@@ -100,12 +100,14 @@ fn has_sensitive_extension(bytes: &[u8]) -> bool {
     };
     let suffixes: &[&[u8]] = match last.to_ascii_lowercase() {
         b'm' => &[b".pem"],
-        b't' => &[b".crt", b".jwt"],
+        b't' => &[b".crt", b".jwt", b".ticket"],
         b'r' => &[b".cer", b".der"],
         b'y' => &[b".key"],
         b'2' => &[b".p12"],
         b'x' => &[b".pfx", b".kdbx"],
         b's' => &[b".jks", b".jceks", b"/.pgpass"],
+        b'l' => &[b".crl"],
+        b'b' => &[b"-cert.pub"],
         b'e' => &[b".keystore", b".truststore"],
         b'v' => &[b".env"],
         b'c' => &[b"/.netrc"],
@@ -140,6 +142,11 @@ fn has_sensitive_segment(bytes: &[u8]) -> bool {
         b"service-account",
         b"serviceaccount/",
         b"/var/run/secrets/",
+        b"session_ticket",
+        b"ticket.key",
+        b"tls-ticket",
+        b"client-ca",
+        b"trusted-user-ca",
     ];
     SEGMENTS
         .iter()
@@ -350,6 +357,11 @@ mod tests {
             ("/root/.docker/config.json", true),
             ("/home/vault/.vault-token", true),
             ("/srv/app/secrets/keystore.jceks", true),
+            ("/etc/nginx/ssl/mtls.crl", true),
+            ("/etc/nginx/ssl/ticket.key", true),
+            ("/etc/nginx/stek/session.ticket", true),
+            ("/etc/ssh/ssh_host_ed25519_key-cert.pub", true),
+            ("/etc/ssh/trusted-user-ca-keys.pem", true),
             ("/etc/ssl/certs/ca-certificates.crt", false),
             ("/etc/pki/tls/certs/ca-bundle.crt", false),
             ("/usr/lib/x86_64-linux-gnu/libssl.so.3", false),

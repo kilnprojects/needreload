@@ -351,7 +351,10 @@ fn extract_sans(cert: &X509Certificate<'_>) -> Vec<String> {
     out
 }
 
-fn read_bounded_tls_file(path: &Path, max_bytes: usize) -> TlsInspectResult<Zeroizing<Vec<u8>>> {
+pub(crate) fn read_bounded_tls_file(
+    path: &Path,
+    max_bytes: usize,
+) -> TlsInspectResult<Zeroizing<Vec<u8>>> {
     let flags = OFlags::RDONLY | OFlags::CLOEXEC;
     // Allow symlink-followed cert files like Let's Encrypt `live/domain/fullchain.pem ->
     // ../../archive/...`, while capping reads cleanly to avoid OOM/IOPS pressure.

@@ -16,7 +16,12 @@ mod output;
 
 type CliResult<T> = Result<T, Box<dyn core::error::Error>>;
 
-use std::{io::Read as _, path::PathBuf, process::ExitCode, time::Duration};
+use std::{
+    io::Read as _,
+    path::{Path, PathBuf},
+    process::ExitCode,
+    time::Duration,
+};
 
 use clap::Parser as _;
 use mimalloc::MiMalloc;
@@ -184,6 +189,16 @@ fn build_scan_config(args: ScanArgs) -> CliResult<ScanConfig> {
         extra_wire_targets.push(parse_wire_arg(raw)?);
     }
 
+    let ssh_dirs = if args.no_ssh {
+        Vec::new()
+    } else if !args.ssh_dirs.is_empty() {
+        args.ssh_dirs
+    } else if args.proc_root == Path::new("/proc") {
+        ScanConfig::default().ssh_dirs
+    } else {
+        Vec::new()
+    };
+
     Ok(ScanConfig {
         proc_root: args.proc_root,
         host_fs_prefix: args.host_prefix,
@@ -193,6 +208,7 @@ fn build_scan_config(args: ScanArgs) -> CliResult<ScanConfig> {
         probe_timeout: Duration::from_millis(args.timeout_ms),
         probe_local_listeners: !args.no_local_wire,
         include_dormant_jobs: !args.no_cron,
+        ssh_dirs,
         ..ScanConfig::default()
     })
 }
@@ -278,6 +294,8 @@ mod tests {
             host_prefix: PathBuf::from("/host"),
             extra_certs: vec![PathBuf::from("/etc/ssl/test.pem")],
             extra_wires: vec![String::from("127.0.0.1:443=/etc/ssl/test.pem")],
+            ssh_dirs: Vec::new(),
+            no_ssh: false,
             no_local_wire: true,
             no_cron: true,
             warn_days: 30,
@@ -340,6 +358,8 @@ mod tests {
             host_prefix: PathBuf::from("/nonexistent_needreload_host"),
             extra_certs: Vec::new(),
             extra_wires: Vec::new(),
+            ssh_dirs: Vec::new(),
+            no_ssh: false,
             no_local_wire: true,
             no_cron: true,
             warn_days: 21,

@@ -252,6 +252,7 @@ async fn app_scan_covers_nr002_stale_inode_nr012_pools_nr006_nr008_and_nr013() -
         host_fs_prefix: tmp.path().to_path_buf(),
         systemd_dirs: Vec::new(),
         cron_roots: vec![cron_dir],
+        ssh_dirs: Vec::new(),
         extra_cert_paths: vec![cert_dir],
         extra_wire_targets: vec![needreload_app::WireTargetSpec {
             addr: "127.0.0.1:9".parse()?,
@@ -260,6 +261,7 @@ async fn app_scan_covers_nr002_stale_inode_nr012_pools_nr006_nr008_and_nr013() -
             protocol: WireProtocol::RawTls,
         }],
         expiry_policy: ExpiryPolicy::default(),
+        ticket_key_max_age_secs: 7 * 86_400,
         probe_timeout: Duration::from_millis(80),
         max_concurrency: 2,
         probe_local_listeners: false,

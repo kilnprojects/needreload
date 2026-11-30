@@ -1,19 +1,26 @@
 //! Linux process attribution, container ID extraction, `RLIMIT_NOFILE` parsing, and
 //! worker split-brain draining detection (for Nginx/HAProxy multi-generation reloads).
 
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
+use memchr::memchr;
 use needreload_domain::ProcessContext;
 
 const MAX_META_BYTES: usize = 32 * 1024;
 
-/// Lightweight process startup metadata used to detect draining older workers sharing a `PPID`.
+/// Lightweight process startup metadata used to detect draining older workers sharing a `PPID`
+/// and read-and-close daemon drift (`NR020`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostProcessSnapshot {
     /// Process context enriched from `/proc/<pid>`.
     pub ctx: ProcessContext,
     /// Process start time in kernel clock ticks since boot (`/proc/<pid>/stat` field 22).
     pub start_time_ticks: u64,
+    /// TLS certificates, keys, CRLs, ticket keys, or SSH certs extracted from `/proc/<pid>/cmdline`.
+    pub cli_artifact_paths: Vec<PathBuf>,
 }
 
 /// Grouping table keyed by `(ppid, comm)` -> `(pid, start_time_ticks, shutting_down)` for
@@ -31,28 +38,72 @@ pub struct CgroupRuntime {
     pub systemd_unit: Option<String>,
 }
 
-/// Builds a sanitized [`ProcessContext`] and start tick for a single `/proc/<pid>` entry.
+/// Reads Linux kernel boot timestamp (`btime <unix_secs>`) once per scan from `<proc_base>/stat`.
+#[must_use]
+pub fn read_proc_boot_time_secs(proc_base: &Path) -> Option<i64> {
+    let raw = crate::read_bounded_nofollow(&proc_base.join("stat"), 64 * 1024).ok()?;
+    parse_proc_stat_btime(&raw)
+}
+
+#[inline]
+fn parse_proc_stat_btime(bytes: &[u8]) -> Option<i64> {
+    let text = core::str::from_utf8(bytes).ok()?;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("btime ") {
+            return rest.trim().parse::<i64>().ok();
+        }
+    }
+    None
+}
+
+/// Converts kernel clock ticks since boot (`/proc/<pid>/stat` field 22) to UNIX seconds.
+#[must_use]
+pub fn ticks_to_unix_secs(boot_time_unix: i64, start_ticks: u64) -> i64 {
+    let hz = rustix::param::clock_ticks_per_second().max(1);
+    let secs = start_ticks
+        .checked_div(hz)
+        .and_then(|s| i64::try_from(s).ok())
+        .unwrap_or(0);
+    boot_time_unix.saturating_add(secs)
+}
+
+/// Builds a sanitized [`ProcessContext`] and start tick for a single `/proc/<pid>` entry, reusing
+/// one path buffer cleanly across metadata reads.
 #[must_use]
 pub fn inspect_process_context(
     pid: u32,
     proc_base: &Path,
     open_fds: u64,
 ) -> Option<HostProcessSnapshot> {
-    let pid_dir = proc_base.join(pid.to_string());
-    let status_bytes =
-        crate::read_bounded_nofollow(&pid_dir.join("status"), MAX_META_BYTES).ok()?;
+    let mut path_buf = proc_base.join(pid.to_string());
+    path_buf.push("status");
+    let status_res = crate::read_bounded_nofollow(&path_buf, MAX_META_BYTES);
+    let _ = path_buf.pop();
+    let status_bytes = status_res.ok()?;
     let (effective_user, group_id, parent_pid) = parse_status_ids(&status_bytes)?;
 
-    let stat_bytes = crate::read_bounded_nofollow(&pid_dir.join("stat"), MAX_META_BYTES).ok()?;
+    path_buf.push("stat");
+    let stat_res = crate::read_bounded_nofollow(&path_buf, MAX_META_BYTES);
+    let _ = path_buf.pop();
+    let stat_bytes = stat_res.ok()?;
     let start_time_ticks = parse_stat_starttime(&stat_bytes).unwrap_or(0);
 
-    let comm = read_trimmed_line(&pid_dir.join("comm"), 128).unwrap_or_default();
-    let cmdline_preview = read_sanitized_cmdline(&pid_dir.join("cmdline"));
+    path_buf.push("comm");
+    let comm = read_trimmed_line(&path_buf, 128).unwrap_or_default();
+    let _ = path_buf.pop();
 
-    let cgroup_raw = read_trimmed_line(&pid_dir.join("cgroup"), MAX_META_BYTES).unwrap_or_default();
+    path_buf.push("cmdline");
+    let (cmdline_preview, cli_artifact_paths) = read_cmdline_info(&path_buf);
+    let _ = path_buf.pop();
+
+    path_buf.push("cgroup");
+    let cgroup_raw = read_trimmed_line(&path_buf, MAX_META_BYTES).unwrap_or_default();
+    let _ = path_buf.pop();
     let cg = resolve_runtime_from_cgroup(&cgroup_raw);
 
-    let nofile_usage = read_nofile_limit(&pid_dir.join("limits")).map(|soft| (open_fds, soft));
+    path_buf.push("limits");
+    let nofile_usage = read_nofile_limit(&path_buf).map(|soft| (open_fds, soft));
+    let _ = path_buf.pop();
 
     Some(HostProcessSnapshot {
         ctx: ProcessContext {
@@ -68,6 +119,7 @@ pub fn inspect_process_context(
             nofile_usage,
         },
         start_time_ticks,
+        cli_artifact_paths,
     })
 }
 
@@ -205,35 +257,95 @@ fn read_trimmed_line(path: &Path, cap: usize) -> Option<String> {
     Some(String::from(s.trim()))
 }
 
-fn read_sanitized_cmdline(path: &Path) -> String {
-    let Ok(bytes) = crate::read_bounded_nofollow(path, 2048) else {
-        return String::new();
+fn read_cmdline_info(path: &Path) -> (String, Vec<PathBuf>) {
+    let Ok(bytes) = crate::read_bounded_nofollow(path, 4096) else {
+        return (String::new(), Vec::new());
     };
+    let scan_paths = memchr(b'/', &bytes).is_some() && memchr(b'.', &bytes).is_some();
     let mut out = String::new();
+    let mut artifact_paths = Vec::new();
+
     for (idx, part) in bytes
         .split(|&b| b == 0)
         .filter(|s| !s.is_empty())
         .enumerate()
     {
-        if idx >= 6 {
+        if scan_paths {
+            collect_cli_artifact_from_arg(part, &mut artifact_paths);
+        }
+        if idx < 6 {
+            append_sanitized_cmdline_arg(idx, part, &mut out);
+        } else if idx == 6 {
             out.push_str(" ...");
-            break;
+            if !scan_paths {
+                break;
+            }
         }
-        if idx > 0 {
-            out.push(' ');
-        }
-        let token = String::from_utf8_lossy(part);
-        // Never leak secret flag values (`--token=XYZ`, `--password=XYZ`) into telemetry.
+    }
+    (out, artifact_paths)
+}
+
+fn append_sanitized_cmdline_arg(idx: usize, part: &[u8], out: &mut String) {
+    if idx > 0 {
+        out.push(' ');
+    }
+    if let Ok(token) = core::str::from_utf8(part) {
         if let Some((flag, _secret)) = token.split_once('=')
             && is_secret_flag(flag)
         {
             out.push_str(flag);
             out.push_str("=<REDACTED>");
         } else {
-            out.push_str(&token);
+            out.push_str(token);
         }
+        return;
     }
-    out
+    let lossy = String::from_utf8_lossy(part);
+    out.push_str(&lossy);
+}
+
+fn collect_cli_artifact_from_arg(part: &[u8], out: &mut Vec<PathBuf>) {
+    let Ok(raw_token) = core::str::from_utf8(part) else {
+        return;
+    };
+    let candidate = raw_token
+        .split_once('=')
+        .map_or(raw_token, |(_, rhs)| rhs)
+        .trim_matches('"')
+        .trim_matches('\'');
+    if !candidate.starts_with('/') || !is_cli_tls_or_secret_artifact(candidate) {
+        return;
+    }
+    let pb = PathBuf::from(candidate);
+    if !out.contains(&pb) {
+        out.push(pb);
+    }
+}
+
+#[inline]
+fn is_cli_tls_or_secret_artifact(path: &str) -> bool {
+    if path.starts_with("/dev/") || path.starts_with("/proc/") || path.starts_with("/sys/") {
+        return false;
+    }
+    let ext_match = Path::new(path).extension().is_some_and(|ext| {
+        ext.eq_ignore_ascii_case("pem")
+            || ext.eq_ignore_ascii_case("crt")
+            || ext.eq_ignore_ascii_case("cer")
+            || ext.eq_ignore_ascii_case("key")
+            || ext.eq_ignore_ascii_case("crl")
+            || ext.eq_ignore_ascii_case("ticket")
+            || ext.eq_ignore_ascii_case("p12")
+            || ext.eq_ignore_ascii_case("pfx")
+    });
+    if ext_match {
+        return true;
+    }
+    let bytes = path.as_bytes();
+    bytes
+        .len()
+        .checked_sub(9)
+        .and_then(|start| bytes.get(start..))
+        .is_some_and(|tail| tail.eq_ignore_ascii_case(b"-cert.pub"))
 }
 
 #[inline]
@@ -268,5 +380,30 @@ mod tests {
 
         let stat = b"1234 (nginx: worker) S 100 1234 1234 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 987654 0 0 0\n";
         assert_eq!(parse_stat_starttime(stat), Some(987_654));
+        assert_eq!(
+            parse_proc_stat_btime(b"cpu  1 2 3\nbtime 1700000000\n"),
+            Some(1_700_000_000)
+        );
+        assert!(ticks_to_unix_secs(1_700_000_000, 500) >= 1_700_000_000);
+    }
+
+    #[test]
+    fn extracts_cli_tls_paths_while_redacting_secret_flags()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let cmd = tmp.path().join("cmdline");
+        std::fs::write(
+            &cmd,
+            b"/usr/bin/app\0--token=secret123\0--a=1\0--b=2\0--c=3\0--d=4\0--tls-cert=/etc/caddy/site.pem\0--crl\0/etc/ssl/mtls.crl\0",
+        )?;
+        let (preview, paths) = read_cmdline_info(&cmd);
+        if !preview.contains("--token=<REDACTED>")
+            || preview.contains("secret123")
+            || !paths.contains(&PathBuf::from("/etc/caddy/site.pem"))
+            || !paths.contains(&PathBuf::from("/etc/ssl/mtls.crl"))
+        {
+            return Err("cmdline artifact extraction or redaction failed".into());
+        }
+        Ok(())
     }
 }

@@ -10,14 +10,14 @@ Tools like `certbot`, `cert-manager`, HashiCorp Vault Agent, and External Secret
 
 With CA/Browser Forum **SC-081v3** cutting max TLS certificate lifetimes (`398d -> 200d -> 100d -> 47d`), disk-only exporters turn green while production drops dead weeks later.
 
-### 16 Production Failure Traps Eliminated (`NR001..NR016`)
+### 20 Production Failure Traps Eliminated (`NR001..NR020`)
 
 | Rule | Class | What `needreload` Catches | Exact Remediation |
 | :--- | :--- | :--- | :--- |
 | **NR001** | Unlinked `(deleted)` FDs / `mmap` | Process holds deleted `.pem`, `.crt`, `.key`, `.jks`, `.env` in RAM | Reload daemon / restart container |
 | **NR002** | Stale Inode Swap | Certbot/Kubelet rotated symlink (`archive/2.pem`) while process holds `archive/1.pem` | Reload daemon (`SIGHUP`) |
 | **NR003** | Bind-Mount / K8s `subPath` Freeze | Docker single-file bind mount or K8s `..timestamp` `subPath` pinned on stale host inode (`moby#15793`, `kubernetes#50345`) | **Restart/Recreate container** (`SIGHUP` cannot fix!) |
-| **NR004** | Wire-vs-Disk TLS Mismatch | Socket (`HTTPS`, `gRPC/h2`, `PostgreSQL SSLRequest`, `Redis TLS`, `SMTP STARTTLS`, `etcd`, `Kafka`, `MQTT`, `AMQPS`) serves old serial != disk | Reload daemon / drain HTTP/2 |
+| **NR004** | Wire-vs-Disk TLS Mismatch | Socket (`HTTPS`, `gRPC/h2`, `PostgreSQL`, `MySQL`, `Redis`, `SMTP/IMAP/LDAP STARTTLS`, `etcd`, `Kafka`, `MQTT`, `AMQPS`) serves old serial != disk (incl. SAN auto-correlation when FD closed!) | Reload daemon / drain HTTP/2 |
 | **NR005** | Split-Rotation Key Mismatch | Cryptographic SPKI or CA signature mismatch (`cert` vs `key`) + partial write mtime skew | **Block reload** until atomic pair fixed |
 | **NR006** | Encrypted Key Trap | Passphrase key breaks silent PostgreSQL `pg_reload_conf()` without `ssl_passphrase_command_supports_reload` | Configure passphrase helper or `0600` key |
 | **NR007** | Incomplete Chain | Leaf cert served without intermediate CA (`redis#7303`, HAProxy) | Append intermediate CA chain |
@@ -30,6 +30,10 @@ With CA/Browser Forum **SC-081v3** cutting max TLS certificate lifetimes (`398d 
 | **NR014** | Safe-to-Revoke Gate | Live PID env, open FD, env file, or dormant cron still uses compromised SHA-256 secret digest | **Exit code `2` — BLOCK REVOKE** |
 | **NR015** | SC-081v3 Certificate Lifecycle | Expired, not-yet-valid, or past remaining days / lifetime percentage budget | Renew certificate |
 | **NR016** | Stale OCSP Stapling | Live TLS socket staples an expired, soon-expiring, revoked, or >7d stale OCSP response | Refresh OCSP cache / reload TLS daemon |
+| **NR017** | Session Ticket Key (`STEK`) Drift | Over-permissive (`0644`), malformed RFC 5077 size, or stale unrotated session ticket key | Restrict `0600` & rotate `ticket.key` |
+| **NR018** | Expired CRL / mTLS Truststore | Expired or soon-expiring X.509 `.crl` locking out all mTLS clients in Nginx/Envoy/Postgres | Refresh CRL & reload daemon |
+| **NR019** | OpenSSH Host/CA Cert Expiry | Expired or expiring `*-cert.pub` host/user certificates (`Vault SSH`, `step-ca`, Teleport) | Re-sign cert & `systemctl reload sshd` |
+| **NR020** | Read-and-Close Post-Boot Drift | Daemon (`Go`, `Caddy`, `Vault`, `sshd`, `Postgres`) closed cert/CRL FD at boot before file mutated on disk | Reload or restart stale daemon |
 
 ## Quickstart
 

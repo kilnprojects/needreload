@@ -62,6 +62,11 @@ pub struct ScanConfig {
     pub probe_local_listeners: bool,
     /// Whether to scan dormant scheduled jobs (`cron` / `systemd.timer`).
     pub include_dormant_jobs: bool,
+    /// Directories scanned for OpenSSH host/CA certificates (`*-cert.pub`, `NR019`).
+    pub ssh_dirs: Vec<PathBuf>,
+    /// Maximum age in seconds before an unrotated TLS session ticket encryption key (`NR017`)
+    /// compromises Forward Secrecy (default 7 days).
+    pub ticket_key_max_age_secs: u64,
 }
 
 impl Default for ScanConfig {
@@ -86,6 +91,8 @@ impl Default for ScanConfig {
             max_concurrency: 16,
             probe_local_listeners: true,
             include_dormant_jobs: true,
+            ssh_dirs: vec![PathBuf::from("/etc/ssh")],
+            ticket_key_max_age_secs: 7 * 86_400,
         }
     }
 }

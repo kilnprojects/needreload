@@ -5,9 +5,15 @@
 
 #![forbid(unsafe_code)]
 
+pub mod artifacts;
 pub mod cert_disk;
 pub mod error;
 pub mod wire_probe;
+
+pub use artifacts::{
+    CrlInspectionSummary, SshCertInspectionSummary, TicketKeyInspectionSummary, inspect_crl_file,
+    inspect_session_ticket_key_file, inspect_ssh_cert_file,
+};
 
 pub use cert_disk::{
     DiskCertCache, KeyInspectionSummary, ParsedCertBundle, extract_first_cert_der,

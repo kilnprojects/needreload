@@ -4,6 +4,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs,
+    net::SocketAddr,
     os::unix::fs::MetadataExt as _,
     path::{Path, PathBuf},
     sync::Arc,
@@ -18,13 +19,19 @@ use needreload_domain::{
 use needreload_linux::{
     OpenSecretFd, ProcessStartMap, TcpSocketEntry, check_mount_drift,
     compare_process_env_against_files, inspect_pid_fds, inspect_process_context,
-    parse_mountinfo_bytes, parse_proc_net_tcp, read_bounded_nofollow, read_proc_environ_digests,
-    scan_pid_maps, scan_scheduled_jobs, scan_systemd_unit_specs_for, summarize_process_sockets,
+    parse_mountinfo_bytes, parse_proc_net_tcp, read_bounded_nofollow, read_proc_boot_time_secs,
+    read_proc_environ_digests, scan_pid_maps, scan_scheduled_jobs, scan_systemd_unit_specs_for,
+    summarize_process_sockets,
 };
 use needreload_tls::{DiskCertCache, WireProtocol, inspect_private_key_file, probe_endpoint};
 use tokio::{sync::Semaphore, task::JoinSet};
 
 use crate::{
+    audit_artifacts::{
+        BootDriftContext, ProcBootArtifact, audit_crl_files, audit_post_boot_disk_drift,
+        audit_ssh_certificates, audit_ticket_key_files, is_crl_path, is_ssh_cert_path,
+        is_ticket_key_path,
+    },
     config::{ScanConfig, WireTargetSpec},
     error::AppResult,
     preflight::expiry_to_finding_fields,
@@ -51,9 +58,11 @@ pub async fn run_scan(cfg: &ScanConfig, host: &str) -> AppResult<ScanReport> {
     let cache = Arc::new(DiskCertCache::new());
 
     let socket_index = build_socket_inode_index(&cfg.proc_root);
+    let proc_boot_unix = read_proc_boot_time_secs(&cfg.proc_root);
     let mut acc = ProcScanAccumulator::default();
 
     for target in &cfg.extra_wire_targets {
+        let _ = acc.seen_wire_addrs.insert(target.addr);
         acc.wire_candidates.push(CandidateWireCheck {
             target: target.clone(),
             process: None,
@@ -62,33 +71,31 @@ pub async fn run_scan(cfg: &ScanConfig, host: &str) -> AppResult<ScanReport> {
     }
 
     scan_proc_tree(cfg, &socket_index, &metrics, &mut acc);
-    audit_observed_systemd_units(cfg, &mut acc);
+    let (san_to_disk, ssh_watch) =
+        audit_host_and_proc_artifacts(cfg, &cache, now_unix, &metrics, &mut acc).await;
 
-    collect_extra_cert_paths(&cfg.extra_cert_paths, &mut acc.cert_paths);
-    audit_cert_files(
-        &acc.cert_paths,
-        &cache,
+    let (wire_findings, verified_wire_paths) = run_wire_probes(
+        acc.wire_candidates,
         cfg,
+        &cache,
+        Arc::new(san_to_disk),
         now_unix,
         &metrics,
-        &mut acc.findings,
     )
     .await;
-    audit_key_files(
-        &acc.key_paths,
-        &acc.non_root_key_holders,
-        &acc.pid_uids,
-        &mut acc.findings,
-    );
-    detect_draining_workers(
-        &acc.start_map,
-        &acc.tls_groups,
-        &acc.tls_pids,
-        &mut acc.findings,
-    );
-
-    let wire_findings = run_wire_probes(acc.wire_candidates, cfg, &cache, now_unix, &metrics).await;
     acc.findings.extend(wire_findings);
+    audit_post_boot_disk_drift(
+        &BootDriftContext {
+            proc_boot_unix,
+            boot_artifacts: &acc.boot_artifacts,
+            ssh_watch_paths: &ssh_watch,
+            sshd_procs: &acc.sshd_procs,
+            latest_child_tick_by_ppid: &acc.latest_child_tick_by_ppid,
+            verified_wire_paths: &verified_wire_paths,
+            fd_drifted_keys: &acc.fd_drifted_keys,
+        },
+        &mut acc.findings,
+    );
 
     if cfg.include_dormant_jobs {
         audit_dormant_jobs(cfg, &cache, now_unix, &metrics, &mut acc.findings).await;
@@ -106,6 +113,47 @@ pub async fn run_scan(cfg: &ScanConfig, host: &str) -> AppResult<ScanReport> {
         metrics.snapshot(),
         acc.findings,
     ))
+}
+
+async fn audit_host_and_proc_artifacts(
+    cfg: &ScanConfig,
+    cache: &DiskCertCache,
+    now_unix: i64,
+    metrics: &ScanMetrics,
+    acc: &mut ProcScanAccumulator,
+) -> (HashMap<String, PathBuf>, Vec<PathBuf>) {
+    audit_observed_systemd_units(cfg, acc);
+    collect_extra_cert_paths(&cfg.extra_cert_paths, &mut acc.cert_paths);
+    let san_to_disk = audit_cert_files(
+        &acc.cert_paths,
+        cache,
+        cfg,
+        now_unix,
+        metrics,
+        &mut acc.findings,
+    )
+    .await;
+    audit_key_files(
+        &acc.key_paths,
+        &acc.non_root_key_holders,
+        &acc.pid_uids,
+        &mut acc.findings,
+    );
+    audit_crl_files(&acc.crl_paths, now_unix, &mut acc.findings);
+    audit_ticket_key_files(
+        &acc.ticket_paths,
+        cfg.ticket_key_max_age_secs,
+        now_unix,
+        &mut acc.findings,
+    );
+    let ssh_watch = audit_ssh_certificates(cfg, &acc.ssh_cert_paths, now_unix, &mut acc.findings);
+    detect_draining_workers(
+        &acc.start_map,
+        &acc.tls_groups,
+        &acc.tls_pids,
+        &mut acc.findings,
+    );
+    (san_to_disk, ssh_watch)
 }
 
 /// Executes a targeted Disk-vs-Wire comparison for `needreload verify-wire`.
@@ -209,6 +257,14 @@ struct ProcScanAccumulator {
     observed_units: HashSet<String>,
     pending_unit_checks: Vec<PendingSystemdPidCheck>,
     non_root_key_holders: BTreeMap<PathBuf, Vec<ProcessContext>>,
+    crl_paths: BTreeSet<PathBuf>,
+    ticket_paths: BTreeSet<PathBuf>,
+    ssh_cert_paths: BTreeSet<PathBuf>,
+    boot_artifacts: Vec<ProcBootArtifact>,
+    sshd_procs: Vec<(ProcessContext, u64)>,
+    latest_child_tick_by_ppid: HashMap<u32, u64>,
+    fd_drifted_keys: HashSet<(u32, String)>,
+    seen_wire_addrs: HashSet<SocketAddr>,
 }
 
 fn scan_proc_tree(
@@ -241,13 +297,38 @@ fn scan_proc_tree(
         };
         let ctx = proc_snap.ctx;
         acc.pid_uids.insert(ctx.pid, ctx.uid);
+        if ctx.ppid > 2 {
+            acc.latest_child_tick_by_ppid
+                .entry(ctx.ppid)
+                .and_modify(|max_tick| *max_tick = (*max_tick).max(proc_snap.start_time_ticks))
+                .or_insert(proc_snap.start_time_ticks);
+        }
+        if ctx.comm == "sshd" {
+            acc.sshd_procs
+                .push((ctx.clone(), proc_snap.start_time_ticks));
+        }
         record_worker_generation(&ctx, proc_snap.start_time_ticks, &mut acc.start_map);
         check_nofile_headroom(&ctx, &mut acc.findings);
 
+        if !proc_snap.cli_artifact_paths.is_empty() {
+            record_cli_artifacts(
+                &proc_snap.cli_artifact_paths,
+                &ctx,
+                proc_snap.start_time_ticks,
+                acc,
+            );
+        }
+
         inspect_pid_mounts(pid, cfg, &ctx, metrics, &mut acc.findings);
         inspect_pid_deleted_mmaps(pid, &cfg.proc_root, &ctx, &mut acc.findings);
-        let est_conns =
-            inspect_pid_secret_fds(&fd_snap, &ctx, cfg.probe_local_listeners, socket_index, acc);
+        let est_conns = inspect_pid_secret_fds(
+            &fd_snap,
+            &ctx,
+            proc_snap.start_time_ticks,
+            cfg.probe_local_listeners,
+            socket_index,
+            acc,
+        );
         if let Some(unit_name) = ctx.systemd_unit.clone() {
             acc.observed_units.insert(unit_name.clone());
             acc.pending_unit_checks.push(PendingSystemdPidCheck {
@@ -256,6 +337,49 @@ fn scan_proc_tree(
                 secret_fds: core::mem::take(&mut fd_snap.secret_fds),
                 unit_name,
             });
+        }
+    }
+}
+
+fn record_cli_artifacts(
+    paths: &[PathBuf],
+    ctx: &ProcessContext,
+    start_ticks: u64,
+    acc: &mut ProcScanAccumulator,
+) {
+    for path in paths {
+        let p_str = path.to_string_lossy();
+        route_artifact_path(path, &p_str, ctx, acc);
+        acc.boot_artifacts.push(ProcBootArtifact {
+            ctx: ctx.clone(),
+            start_ticks,
+            path: path.clone(),
+            detail: "cmdline",
+        });
+    }
+}
+
+fn route_artifact_path(
+    path: &Path,
+    path_str: &str,
+    ctx: &ProcessContext,
+    acc: &mut ProcScanAccumulator,
+) {
+    if is_crl_path(path_str) {
+        acc.crl_paths.insert(path.to_path_buf());
+    } else if is_ticket_key_path(path_str) {
+        acc.ticket_paths.insert(path.to_path_buf());
+    } else if is_ssh_cert_path(path_str) {
+        acc.ssh_cert_paths.insert(path.to_path_buf());
+    } else if is_cert_extension(path_str) {
+        acc.cert_paths.insert(path.to_path_buf());
+    } else if is_key_extension(path_str) {
+        acc.key_paths.insert(path.to_path_buf());
+        if ctx.uid != 0 {
+            acc.non_root_key_holders
+                .entry(path.to_path_buf())
+                .or_default()
+                .push(ctx.clone());
         }
     }
 }
@@ -388,8 +512,11 @@ fn inspect_pid_mounts(
     metrics: &ScanMetrics,
     findings: &mut Vec<Finding>,
 ) {
-    let pid_dir = cfg.proc_root.join(pid.to_string());
-    let Ok(bytes) = read_bounded_nofollow(&pid_dir.join("mountinfo"), 2 * 1024 * 1024) else {
+    let mut pid_dir = cfg.proc_root.join(pid.to_string());
+    pid_dir.push("mountinfo");
+    let bytes_res = read_bounded_nofollow(&pid_dir, 2 * 1024 * 1024);
+    let _ = pid_dir.pop();
+    let Ok(bytes) = bytes_res else {
         return;
     };
     let entries = parse_mountinfo_bytes(&bytes);
@@ -397,9 +524,9 @@ fn inspect_pid_mounts(
         .mounts_inspected
         .add(u64::try_from(entries.len()).unwrap_or(u64::MAX));
 
-    let proc_root_dir = pid_dir.join("root");
+    pid_dir.push("root");
     for entry in entries {
-        if let Some(ev) = check_mount_drift(&entry, &proc_root_dir, &cfg.host_fs_prefix) {
+        if let Some(ev) = check_mount_drift(&entry, &pid_dir, &cfg.host_fs_prefix) {
             let reason = if ev.is_k8s_subpath {
                 "Kubernetes subPath bind mount frozen on old ..timestamp inode"
             } else {
@@ -427,6 +554,7 @@ fn inspect_pid_mounts(
 fn inspect_pid_secret_fds(
     fd_snap: &needreload_linux::OpenFdSnapshot,
     ctx: &ProcessContext,
+    start_ticks: u64,
     probe_local: bool,
     socket_index: &HashMap<u64, TcpSocketEntry>,
     acc: &mut ProcScanAccumulator,
@@ -450,22 +578,22 @@ fn inspect_pid_secret_fds(
 
     for sfd in &fd_snap.secret_fds {
         let path = PathBuf::from(&sfd.path);
-        if is_cert_extension(&sfd.path) {
-            acc.cert_paths.insert(path.clone());
-            if primary_cert.is_none() {
-                primary_cert = Some(path);
-            }
-        } else if is_key_extension(&sfd.path) {
-            acc.key_paths.insert(path.clone());
-            if ctx.uid != 0 {
-                acc.non_root_key_holders
-                    .entry(path)
-                    .or_default()
-                    .push(ctx.clone());
-            }
+        if primary_cert.is_none() && is_cert_extension(&sfd.path) {
+            primary_cert = Some(path.clone());
+        }
+        route_artifact_path(&path, &sfd.path, ctx, acc);
+        if is_crl_path(&sfd.path) || is_ticket_key_path(&sfd.path) {
+            acc.boot_artifacts.push(ProcBootArtifact {
+                ctx: ctx.clone(),
+                start_ticks,
+                path,
+                detail: "open_fd",
+            });
         }
 
-        classify_fd_drift(sfd, ctx, &mut acc.findings);
+        if classify_fd_drift(sfd, ctx, &mut acc.findings) {
+            acc.fd_drifted_keys.insert((ctx.pid, sfd.path.clone()));
+        }
         maybe_flag_pool_staleness(
             sfd,
             ctx,
@@ -474,24 +602,31 @@ fn inspect_pid_secret_fds(
         );
     }
 
-    if probe_local && let Some(cert_p) = primary_cert {
+    if probe_local {
         for sock in net_summary.listening {
-            acc.wire_candidates.push(CandidateWireCheck {
-                target: WireTargetSpec {
-                    addr: sock.addr,
-                    sni: None,
-                    expected_cert_path: Some(cert_p.clone()),
-                    protocol: WireProtocol::Auto,
-                },
-                process: Some(ctx.clone()),
-                strict_tls_expected: is_standard_tls_port(sock.addr.port()),
-            });
+            let is_std_tls = is_standard_tls_port(sock.addr.port());
+            if (primary_cert.is_some() || is_std_tls) && acc.seen_wire_addrs.insert(sock.addr) {
+                acc.wire_candidates.push(CandidateWireCheck {
+                    target: WireTargetSpec {
+                        addr: sock.addr,
+                        sni: None,
+                        expected_cert_path: primary_cert.clone(),
+                        protocol: WireProtocol::Auto,
+                    },
+                    process: Some(ctx.clone()),
+                    strict_tls_expected: primary_cert.is_some() && is_std_tls,
+                });
+            }
         }
     }
     net_summary.established_connections
 }
 
-fn classify_fd_drift(sfd: &OpenSecretFd, ctx: &ProcessContext, findings: &mut Vec<Finding>) {
+fn classify_fd_drift(
+    sfd: &OpenSecretFd,
+    ctx: &ProcessContext,
+    findings: &mut Vec<Finding>,
+) -> bool {
     if sfd.is_deleted {
         let remediation = if ctx.container_id.is_some() {
             RemediationAction::RestartProcessOrRecreateContainer {
@@ -523,6 +658,7 @@ fn classify_fd_drift(sfd: &OpenSecretFd, ctx: &ProcessContext, findings: &mut Ve
             process: Some(ctx.clone()),
             remediation,
         });
+        return true;
     } else if let Some(disk_ino) = sfd.current_disk_inode
         && disk_ino != sfd.open_inode
     {
@@ -546,7 +682,9 @@ fn classify_fd_drift(sfd: &OpenSecretFd, ctx: &ProcessContext, findings: &mut Ve
                 )),
             },
         });
+        return true;
     }
+    false
 }
 
 fn maybe_flag_pool_staleness(
@@ -643,11 +781,16 @@ async fn audit_cert_files(
     now_unix: i64,
     metrics: &ScanMetrics,
     findings: &mut Vec<Finding>,
-) {
+) -> HashMap<String, PathBuf> {
+    let mut san_to_disk: HashMap<String, PathBuf> = HashMap::new();
     for path in cert_paths {
         let Ok(bundle) = cache.load_or_parse(path, metrics).await else {
             continue;
         };
+        for san in &bundle.leaf.sans {
+            let lower = san.to_ascii_lowercase();
+            let _ = san_to_disk.entry(lower).or_insert_with(|| path.clone());
+        }
         let path_str = path.display().to_string();
 
         if bundle.incomplete_chain {
@@ -694,6 +837,7 @@ async fn audit_cert_files(
             });
         }
     }
+    san_to_disk
 }
 
 fn audit_key_files(
@@ -845,104 +989,159 @@ async fn run_wire_probes(
     candidates: Vec<CandidateWireCheck>,
     cfg: &ScanConfig,
     cache: &Arc<DiskCertCache>,
+    san_to_disk: Arc<HashMap<String, PathBuf>>,
     now_unix: i64,
     metrics: &Arc<ScanMetrics>,
-) -> Vec<Finding> {
+) -> (Vec<Finding>, HashSet<PathBuf>) {
     let conc = cfg.max_concurrency.max(1);
     let sem = Arc::new(Semaphore::new(conc));
     let mut set = JoinSet::new();
+    let check_host_le = cfg.proc_root == Path::new("/proc");
 
     for item in candidates {
         let permit_sem = Arc::clone(&sem);
-        let probe_cache = Arc::clone(cache);
-        let probe_metrics = Arc::clone(metrics);
-        let probe_timeout = cfg.probe_timeout;
-        let policy = cfg.expiry_policy;
+        let ctx = WireProbeTaskCtx {
+            cache: Arc::clone(cache),
+            san_to_disk: Arc::clone(&san_to_disk),
+            metrics: Arc::clone(metrics),
+            check_host_le,
+            probe_timeout: cfg.probe_timeout,
+            policy: cfg.expiry_policy,
+            now_unix,
+        };
 
         set.spawn(async move {
             let Ok(_permit) = permit_sem.acquire_owned().await else {
-                return Vec::new();
+                return (Vec::new(), None);
             };
-            probe_single_candidate(
-                item,
-                &probe_cache,
-                probe_timeout,
-                policy,
-                now_unix,
-                &probe_metrics,
-            )
-            .await
+            probe_single_candidate(item, &ctx).await
         });
     }
 
     let mut collected = Vec::new();
+    let mut verified_paths = HashSet::new();
     while let Some(res) = set.join_next().await {
-        if let Ok(mut part) = res {
+        if let Ok((mut part, verified)) = res {
             collected.append(&mut part);
+            if let Some(vp) = verified {
+                verified_paths.insert(vp);
+            }
         }
     }
-    collected
+    (collected, verified_paths)
+}
+
+struct WireProbeTaskCtx {
+    cache: Arc<DiskCertCache>,
+    san_to_disk: Arc<HashMap<String, PathBuf>>,
+    metrics: Arc<ScanMetrics>,
+    check_host_le: bool,
+    probe_timeout: Duration,
+    policy: needreload_domain::ExpiryPolicy,
+    now_unix: i64,
 }
 
 async fn probe_single_candidate(
     item: CandidateWireCheck,
-    cache: &DiskCertCache,
-    probe_timeout: Duration,
-    policy: needreload_domain::ExpiryPolicy,
-    now_unix: i64,
-    metrics: &ScanMetrics,
-) -> Vec<Finding> {
-    metrics.wire_probes_run.increment();
+    ctx: &WireProbeTaskCtx,
+) -> (Vec<Finding>, Option<PathBuf>) {
+    ctx.metrics.wire_probes_run.increment();
     let wire = match probe_endpoint(
         item.target.addr,
         item.target.sni.as_deref(),
         item.target.protocol,
-        probe_timeout,
+        ctx.probe_timeout,
     )
     .await
     {
         Ok(ok) => ok,
         Err(err) => {
-            metrics.wire_probes_failed.increment();
+            ctx.metrics.wire_probes_failed.increment();
             if item.strict_tls_expected {
-                return vec![Finding {
-                    rule_id: std::borrow::Cow::Borrowed("NR004"),
-                    severity: Severity::Medium,
-                    summary: format!(
-                        "Expected TLS listener {} failed active probe: {err}",
-                        item.target.addr
-                    ),
-                    details: FindingKind::CertificateLifecycleAlert {
-                        target: item.target.addr.to_string(),
-                        seconds_delta: 0,
-                        remaining_permille: 0,
-                        subject: String::from("<PROBE_FAILED>"),
-                    },
-                    process: item.process,
-                    remediation: RemediationAction::FixArtifactBeforeReload {
-                        hint: Box::from("Inspect listener health and TLS handshake configuration."),
-                    },
-                }];
+                return (
+                    vec![Finding {
+                        rule_id: std::borrow::Cow::Borrowed("NR004"),
+                        severity: Severity::Medium,
+                        summary: format!(
+                            "Expected TLS listener {} failed active probe: {err}",
+                            item.target.addr
+                        ),
+                        details: FindingKind::CertificateLifecycleAlert {
+                            target: item.target.addr.to_string(),
+                            seconds_delta: 0,
+                            remaining_permille: 0,
+                            subject: String::from("<PROBE_FAILED>"),
+                        },
+                        process: item.process,
+                        remediation: RemediationAction::FixArtifactBeforeReload {
+                            hint: Box::from(
+                                "Inspect listener health and TLS handshake configuration.",
+                            ),
+                        },
+                    }],
+                    None,
+                );
             }
-            return Vec::new();
+            return (Vec::new(), None);
         },
     };
 
     let mut out = Vec::new();
-    if let Some(disk_path) = &item.target.expected_cert_path
-        && let Ok(disk_bundle) = cache.load_or_parse(disk_path, metrics).await
-        && wire.cert.sha256_der_hex != disk_bundle.leaf.sha256_der_hex
+    let disk_candidate =
+        item.target.expected_cert_path.clone().or_else(|| {
+            find_disk_cert_by_wire_sans(&wire.cert, &ctx.san_to_disk, ctx.check_host_le)
+        });
+
+    let mut verified_path = None;
+    if let Some(disk_path) = disk_candidate
+        && let Ok(disk_bundle) = ctx.cache.load_or_parse(&disk_path, &ctx.metrics).await
     {
-        out.push(build_wire_mismatch_finding(
-            &wire,
-            &disk_bundle.leaf,
-            &disk_path.display().to_string(),
-            item.process.clone(),
-        ));
+        if wire.cert.sha256_der_hex == disk_bundle.leaf.sha256_der_hex {
+            verified_path = Some(disk_path);
+        } else {
+            out.push(build_wire_mismatch_finding(
+                &wire,
+                &disk_bundle.leaf,
+                &disk_path.display().to_string(),
+                item.process.clone(),
+            ));
+        }
     }
 
-    append_wire_expiry_and_ocsp_findings(&wire, policy, now_unix, item.process, &mut out);
-    out
+    append_wire_expiry_and_ocsp_findings(&wire, ctx.policy, ctx.now_unix, item.process, &mut out);
+    (out, verified_path)
+}
+
+fn find_disk_cert_by_wire_sans(
+    wire_cert: &CertIdentity,
+    san_to_disk: &HashMap<String, PathBuf>,
+    check_host_le: bool,
+) -> Option<PathBuf> {
+    for san in &wire_cert.sans {
+        let lower = san.to_ascii_lowercase();
+        if let Some(mapped) = san_to_disk.get(&lower) {
+            return Some(mapped.clone());
+        }
+        if check_host_le && is_safe_dns_label(&lower) {
+            let le_fullchain = Path::new("/etc/letsencrypt/live")
+                .join(&lower)
+                .join("fullchain.pem");
+            if le_fullchain.is_file() {
+                return Some(le_fullchain);
+            }
+        }
+    }
+    None
+}
+
+#[inline]
+fn is_safe_dns_label(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('*')
+        && !name.contains("..")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
 }
 
 fn append_wire_expiry_and_ocsp_findings(
@@ -983,7 +1182,7 @@ fn append_wire_expiry_and_ocsp_findings(
 }
 
 fn append_ocsp_staple_finding(
-    endpoint: std::net::SocketAddr,
+    endpoint: SocketAddr,
     staple: needreload_tls::OcspStapleInfo,
     now_unix: i64,
     process: Option<ProcessContext>,
@@ -1189,13 +1388,18 @@ fn is_env_extension(p: &str) -> bool {
 const fn is_standard_tls_port(port: u16) -> bool {
     matches!(
         port,
-        443 | 465
+        143 | 389
+            | 443
+            | 465
             | 636
             | 993
             | 995
             | 2379
             | 2380
+            | 3306
             | 4317
+            | 5432
+            | 5433
             | 5671
             | 6379
             | 6443
@@ -1275,9 +1479,9 @@ mod tests {
 
     #[test]
     fn flags_expired_soon_revoked_and_stale_ocsp_staples() {
-        let ep: std::net::SocketAddr = "127.0.0.1:443"
+        let ep: SocketAddr = "127.0.0.1:443"
             .parse()
-            .unwrap_or_else(|_| std::net::SocketAddr::from(([127, 0, 0, 1], 443)));
+            .unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], 443)));
         let mut findings = Vec::new();
         let now = 2_000_000_000_i64;
         let cases = [
@@ -1317,6 +1521,36 @@ mod tests {
         assert!(is_standard_tls_port(8501));
         assert!(is_standard_tls_port(8883));
         assert!(is_standard_tls_port(9093));
+        assert!(is_standard_tls_port(143));
+        assert!(is_standard_tls_port(389));
+        assert!(is_standard_tls_port(3306));
         let _ = ExpiryPolicy::default();
+    }
+
+    #[test]
+    fn correlates_wire_sans_to_disk_cert_paths() {
+        let mut san_map = HashMap::new();
+        san_map.insert(
+            String::from("api.internal.example"),
+            PathBuf::from("/etc/ssl/api.pem"),
+        );
+        let wire_id = CertIdentity {
+            sha256_der_hex: String::from("aa"),
+            spki_sha256_hex: String::from("bb"),
+            serial_hex: String::from("01"),
+            subject: String::from("CN=api"),
+            issuer: String::from("CN=ca"),
+            not_before_unix: 1,
+            not_after_unix: 2,
+            sans: vec![String::from("../bad"), String::from("API.Internal.Example")],
+            chain_len: 1,
+        };
+        assert_eq!(
+            find_disk_cert_by_wire_sans(&wire_id, &san_map, false),
+            Some(PathBuf::from("/etc/ssl/api.pem"))
+        );
+        assert!(is_safe_dns_label("api.internal.example"));
+        assert!(!is_safe_dns_label("*.wildcard.example"));
+        assert!(!is_safe_dns_label("../traversal"));
     }
 }

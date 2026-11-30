@@ -286,12 +286,56 @@ pub enum FindingKind {
         /// Seconds remaining until `nextUpdate` (negative when already expired).
         seconds_delta: i64,
     },
+    /// TLS session ticket encryption key (`STEK`) is over-permissive, malformed, or unrotated (`NR017`).
+    StaleSessionTicketKey {
+        /// Session ticket key path.
+        path: String,
+        /// Age since last file modification in seconds.
+        age_secs: u64,
+        /// POSIX mode bits.
+        mode: u32,
+        /// Reason marker (`unsafe_permissions`, `invalid_key_length`, `stale_forward_secrecy`).
+        detail: String,
+    },
+    /// X.509 CRL or mTLS truststore has expired, is expiring soon, or is invalid (`NR018`).
+    StaleCrlOrTruststore {
+        /// Disk CRL or truststore path.
+        path: String,
+        /// Seconds until `nextUpdate` (negative when overdue).
+        seconds_delta: i64,
+        /// Issuer distinguished name summary.
+        issuer: String,
+        /// Reason marker (`crl_expired`, `crl_expiring_soon`, `crl_missing_next_update`).
+        detail: String,
+    },
+    /// OpenSSH host/user/CA certificate expired, not yet valid, or near expiry (`NR019`).
+    SshCertificateAlert {
+        /// Certificate path (`*-cert.pub`).
+        path: String,
+        /// OpenSSH certificate key identifier.
+        key_id: String,
+        /// Seconds remaining until `valid_before` (negative when expired).
+        seconds_delta: i64,
+        /// Alert marker (`expired`, `not_yet_valid`, `critical_window`, `warn_window`).
+        detail: String,
+    },
+    /// Disk certificate, key, CRL, or SSH artifact changed after a read-and-close daemon booted (`NR020`).
+    DiskArtifactMutatedAfterBoot {
+        /// On-disk artifact path mutated after process start.
+        path: String,
+        /// Process start timestamp in UNIX seconds.
+        process_started_unix: i64,
+        /// Artifact modification timestamp in UNIX seconds.
+        file_mtime_secs: i64,
+        /// Correlation source (`cmdline`, `open_fd`, `ssh_host_cert`).
+        detail: String,
+    },
 }
 
 /// Complete audit finding pairing root cause, process attribution, and safe remediation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Finding {
-    /// Deterministic rule code (`NR001..NR016`) stable across CLI, SARIF, and future UI.
+    /// Deterministic rule code (`NR001..NR020`) stable across CLI, SARIF, and future UI.
     pub rule_id: Cow<'static, str>,
     /// Severity level determining exit code and alert routing.
     pub severity: Severity,

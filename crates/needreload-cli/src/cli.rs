@@ -43,10 +43,11 @@ pub(crate) enum OutputFormat {
 /// Wire protocol selector for active probing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Default)]
 pub(crate) enum CliWireProtocol {
-    /// Infer by TCP port (`5432` Postgres, `25/587` SMTP, otherwise raw TLS).
+    /// Infer by TCP port (`5432` Postgres, `25/587` SMTP, `143` IMAP, `389` LDAP, `3306` MySQL,
+    /// otherwise raw TLS).
     #[default]
     Auto,
-    /// Direct TLS (`HTTPS`, `gRPC/h2`, `Redis TLS`, `Kafka SSL`, `kubelet`).
+    /// Direct TLS (`HTTPS`, `gRPC/h2`, `Redis TLS`, `Kafka SSL`, `etcd`, `kubelet`).
     Tls,
     /// PostgreSQL `SSLRequest` preamble -> TLS upgrade.
     Postgres,
@@ -54,6 +55,12 @@ pub(crate) enum CliWireProtocol {
     Redis,
     /// SMTP `EHLO` + `STARTTLS` upgrade.
     Smtp,
+    /// IMAP `a001 STARTTLS` upgrade (`143`).
+    Imap,
+    /// `LDAPv3` `StartTLS` extended request (`389`).
+    Ldap,
+    /// MySQL/MariaDB `CLIENT_SSL` upgrade (`3306`).
+    Mysql,
 }
 
 impl From<CliWireProtocol> for WireProtocol {
@@ -63,6 +70,9 @@ impl From<CliWireProtocol> for WireProtocol {
             CliWireProtocol::Tls | CliWireProtocol::Redis => Self::RawTls,
             CliWireProtocol::Postgres => Self::PostgresSslRequest,
             CliWireProtocol::Smtp => Self::SmtpStarttls,
+            CliWireProtocol::Imap => Self::ImapStarttls,
+            CliWireProtocol::Ldap => Self::LdapStarttls,
+            CliWireProtocol::Mysql => Self::MysqlSsl,
         }
     }
 }
@@ -124,6 +134,10 @@ pub(crate) enum Commands {
 
 /// Arguments for `needreload scan`.
 #[derive(Debug, Parser)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent CLI opt-out flags for clap (--no-local-wire, --no-cron, --no-ssh)"
+)]
 pub(crate) struct ScanArgs {
     /// Output format.
     #[arg(long, value_enum, default_value_t = OutputFormat::Table)]
@@ -152,6 +166,14 @@ pub(crate) struct ScanArgs {
     /// Skip scanning cron / systemd.timer units for dormant jobs.
     #[arg(long, default_value_t = false)]
     pub no_cron: bool,
+
+    /// Directories scanned for OpenSSH `*-cert.pub` host/CA certificates (defaults to `/etc/ssh` on host `/proc`).
+    #[arg(long = "ssh-dir", value_name = "PATH")]
+    pub ssh_dirs: Vec<PathBuf>,
+
+    /// Disable OpenSSH host/CA certificate audit (`NR019`).
+    #[arg(long, default_value_t = false)]
+    pub no_ssh: bool,
 
     /// Warning expiry threshold in days (`SC-081v3`).
     #[arg(long, default_value_t = 21)]

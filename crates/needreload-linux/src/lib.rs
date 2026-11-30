@@ -21,7 +21,7 @@ use std::{io::Read as _, path::Path};
 
 pub use container::{
     CgroupRuntime, HostProcessSnapshot, ProcessStartMap, inspect_process_context,
-    read_nofile_limit, resolve_runtime_from_cgroup,
+    read_nofile_limit, read_proc_boot_time_secs, resolve_runtime_from_cgroup, ticks_to_unix_secs,
 };
 pub use cron::{DormantJobEntry, scan_scheduled_jobs};
 pub use environ::{

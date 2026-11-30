@@ -30,7 +30,7 @@ hmac = { version = "0.13.0", default-features = false }
 jiff = { version = "1.0.3", default-features = false, features = ["std"] }
 memchr = { version = "2.8.3", default-features = false }
 mimalloc = { version = "0.1.52", default-features = false }
-rustix = { version = "1.1.6", default-features = false, features = ["fs", "process", "std"] }
+rustix = { version = "1.1.6", default-features = false, features = ["fs", "param", "process", "std"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "tls12", "std"] }
 rustls-pki-types = { version = "1.16.0", default-features = false, features = ["std"] }
 serde = { version = "1.0.229", default-features = false, features = ["derive", "alloc"] }

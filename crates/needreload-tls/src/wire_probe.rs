@@ -32,14 +32,20 @@ use crate::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WireProtocol {
     /// Automatically choose protocol based on canonical TCP port (`5432` Postgres, `25/587` SMTP,
-    /// otherwise direct TLS).
+    /// `143` IMAP, `389` LDAP, `3306` MySQL/MariaDB, otherwise direct TLS).
     Auto,
-    /// Direct TLS handshake (`HTTPS`, `gRPC`, `Redis TLS`, `Kafka SSL`, `kubelet`).
+    /// Direct TLS handshake (`HTTPS`, `gRPC`, `Redis TLS`, `Kafka SSL`, `etcd`, `kubelet`).
     RawTls,
     /// PostgreSQL `SSLRequest` 8-byte preamble (`[0,0,0,8, 4,210,22,47]` -> `'S'`) before TLS.
     PostgresSslRequest,
     /// SMTP `EHLO` + `STARTTLS` upgrade negotiation.
     SmtpStarttls,
+    /// IMAP `a001 STARTTLS` upgrade negotiation (`143`).
+    ImapStarttls,
+    /// `LDAPv3` `ExtendedRequest` `StartTLS` OID `1.3.6.1.4.1.1466.20037` (`389`).
+    LdapStarttls,
+    /// MySQL/MariaDB initial Greeting + 36-byte `CLIENT_SSL` `SSLRequest` (`3306`).
+    MysqlSsl,
 }
 
 impl WireProtocol {
@@ -49,10 +55,16 @@ impl WireProtocol {
         match self {
             Self::PostgresSslRequest => "postgres_ssl",
             Self::SmtpStarttls => "smtp_starttls",
+            Self::ImapStarttls => "imap_starttls",
+            Self::LdapStarttls => "ldap_starttls",
+            Self::MysqlSsl => "mysql_ssl",
             Self::RawTls => "tls",
             Self::Auto => match port {
                 5432 | 5433 => "postgres_ssl",
                 25 | 587 => "smtp_starttls",
+                143 => "imap_starttls",
+                389 => "ldap_starttls",
+                3306 => "mysql_ssl",
                 _ => "tls",
             },
         }
@@ -183,6 +195,9 @@ pub async fn probe_endpoint(
         match resolved_proto {
             "postgres_ssl" => negotiate_postgres_ssl(&mut stream, &endpoint_label).await?,
             "smtp_starttls" => negotiate_smtp_starttls(&mut stream, &endpoint_label).await?,
+            "imap_starttls" => negotiate_imap_starttls(&mut stream, &endpoint_label).await?,
+            "ldap_starttls" => negotiate_ldap_starttls(&mut stream, &endpoint_label).await?,
+            "mysql_ssl" => negotiate_mysql_ssl(&mut stream, &endpoint_label).await?,
             _ => {},
         }
 
@@ -373,6 +388,166 @@ async fn negotiate_smtp_starttls(stream: &mut TcpStream, label: &str) -> TlsInsp
             detail: format!("SMTP STARTTLS rejected: {}", line.trim()).into_boxed_str(),
         });
     }
+    Ok(())
+}
+
+async fn negotiate_imap_starttls(stream: &mut TcpStream, label: &str) -> TlsInspectResult<()> {
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    let _ = reader
+        .read_line(&mut line)
+        .await
+        .map_err(|err| TlsInspectError::WireProbeFailed {
+            endpoint: Box::from(label),
+            detail: err.to_string().into_boxed_str(),
+        })?;
+    if !line.starts_with("* OK") && !line.starts_with("* PREAUTH") {
+        return Err(TlsInspectError::WireProbeFailed {
+            endpoint: Box::from(label),
+            detail: format!("unexpected IMAP banner: {}", line.trim()).into_boxed_str(),
+        });
+    }
+    reader
+        .get_mut()
+        .write_all(b"a001 STARTTLS\r\n")
+        .await
+        .map_err(|err| TlsInspectError::WireProbeFailed {
+            endpoint: Box::from(label),
+            detail: err.to_string().into_boxed_str(),
+        })?;
+    for _ in 0..32 {
+        line.clear();
+        let read =
+            reader
+                .read_line(&mut line)
+                .await
+                .map_err(|err| TlsInspectError::WireProbeFailed {
+                    endpoint: Box::from(label),
+                    detail: err.to_string().into_boxed_str(),
+                })?;
+        if read == 0 {
+            break;
+        }
+        if line.starts_with("a001 OK") {
+            return Ok(());
+        }
+        if line.starts_with("a001 NO") || line.starts_with("a001 BAD") {
+            return Err(TlsInspectError::WireProbeFailed {
+                endpoint: Box::from(label),
+                detail: format!("IMAP STARTTLS rejected: {}", line.trim()).into_boxed_str(),
+            });
+        }
+    }
+    Err(TlsInspectError::WireProbeFailed {
+        endpoint: Box::from(label),
+        detail: Box::from("IMAP STARTTLS received no completion status"),
+    })
+}
+
+async fn negotiate_ldap_starttls(stream: &mut TcpStream, label: &str) -> TlsInspectResult<()> {
+    // LDAPv3 ExtendedRequest for StartTLS OID 1.3.6.1.4.1.1466.20037 (RFC 4511/4513).
+    const LDAP_STARTTLS_REQ: [u8; 31] = [
+        0x30, 0x1d, 0x02, 0x01, 0x01, 0x77, 0x18, 0x80, 0x16, b'1', b'.', b'3', b'.', b'6', b'.',
+        b'1', b'.', b'4', b'.', b'1', b'.', b'1', b'4', b'6', b'6', b'.', b'2', b'0', b'0', b'3',
+        b'7',
+    ];
+    stream
+        .write_all(&LDAP_STARTTLS_REQ)
+        .await
+        .map_err(|err| TlsInspectError::WireProbeFailed {
+            endpoint: Box::from(label),
+            detail: format!("LDAP StartTLS write failed: {err}").into_boxed_str(),
+        })?;
+    let mut buf = [0_u8; 512];
+    let n = stream
+        .read(&mut buf)
+        .await
+        .map_err(|err| TlsInspectError::WireProbeFailed {
+            endpoint: Box::from(label),
+            detail: format!("LDAP StartTLS read failed: {err}").into_boxed_str(),
+        })?;
+    let ok = parse_ldap_starttls_ok(buf.get(..n).unwrap_or(&[]));
+    if !ok {
+        return Err(TlsInspectError::WireProbeFailed {
+            endpoint: Box::from(label),
+            detail: Box::from("LDAP server rejected StartTLS ExtendedRequest"),
+        });
+    }
+    Ok(())
+}
+
+fn parse_ldap_starttls_ok(raw: &[u8]) -> bool {
+    let Some(msg) = parse_der_tlv(raw) else {
+        return false;
+    };
+    if msg.tag != 0x30 {
+        return false;
+    }
+    let Some(id) = parse_der_tlv(msg.value) else {
+        return false;
+    };
+    let Some(ext_resp) = parse_der_tlv(id.rest) else {
+        return false;
+    };
+    if ext_resp.tag != 0x78 {
+        return false;
+    }
+    let Some(res_code) = parse_der_tlv(ext_resp.value) else {
+        return false;
+    };
+    res_code.tag == 0x0a && res_code.value == [0]
+}
+
+async fn negotiate_mysql_ssl(stream: &mut TcpStream, label: &str) -> TlsInspectResult<()> {
+    let mut hdr = [0_u8; 4];
+    stream
+        .read_exact(&mut hdr)
+        .await
+        .map_err(|err| TlsInspectError::WireProbeFailed {
+            endpoint: Box::from(label),
+            detail: format!("MySQL greeting header failed: {err}").into_boxed_str(),
+        })?;
+    let [b0, b1, b2, _seq] = hdr;
+    let payload_len = usize::from(b0) | (usize::from(b1) << 8) | (usize::from(b2) << 16);
+    if !(16..=16 * 1024).contains(&payload_len) {
+        return Err(TlsInspectError::WireProbeFailed {
+            endpoint: Box::from(label),
+            detail: Box::from("unexpected MySQL greeting length"),
+        });
+    }
+    let mut payload = vec![0_u8; payload_len];
+    stream
+        .read_exact(&mut payload)
+        .await
+        .map_err(|err| TlsInspectError::WireProbeFailed {
+            endpoint: Box::from(label),
+            detail: format!("MySQL greeting read failed: {err}").into_boxed_str(),
+        })?;
+    let nul_pos = payload.iter().skip(1).position(|&b| b == 0).unwrap_or(0);
+    // Offset after proto(1) + version(nul_pos+1) + conn_id(4) + scramble1(8) + filler(1).
+    let cap_off = nul_pos.saturating_add(15);
+    let cap_lo = payload.get(cap_off).copied().unwrap_or(0);
+    let cap_hi = payload.get(cap_off.saturating_add(1)).copied().unwrap_or(0);
+    let caps = u16::from_le_bytes([cap_lo, cap_hi]);
+    if (caps & 0x0800) == 0 {
+        return Err(TlsInspectError::WireProbeFailed {
+            endpoint: Box::from(label),
+            detail: Box::from("MySQL server does not advertise CLIENT_SSL capability"),
+        });
+    }
+    // 32-byte MySQL SSLRequest payload (CLIENT_SSL | CLIENT_PROTOCOL_41 | utf8).
+    let req: [u8; 36] = [
+        0x20, 0x00, 0x00, 0x01, 0x05, 0x88, 0x0a, 0x00, 0x00, 0x00, 0x00, 0x01, 0x21, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
+    stream
+        .write_all(&req)
+        .await
+        .map_err(|err| TlsInspectError::WireProbeFailed {
+            endpoint: Box::from(label),
+            detail: format!("MySQL SSLRequest write failed: {err}").into_boxed_str(),
+        })?;
     Ok(())
 }
 
@@ -674,6 +849,96 @@ mod tests {
         });
         if outcome.ocsp_staple != expected {
             return Err("live TLS handshake did not capture stapled OCSP response".into());
+        }
+        Ok(())
+    }
+
+    async fn spawn_upgrade_server<F, Fut>(
+        srv_cfg: Arc<rustls::ServerConfig>,
+        handler: F,
+    ) -> Result<SocketAddr, Box<dyn core::error::Error>>
+    where
+        F: FnOnce(TcpStream) -> Fut + Send + 'static,
+        Fut: Future<Output = Option<TcpStream>> + Send,
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let acceptor = tokio_rustls::TlsAcceptor::from(srv_cfg);
+        tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await
+                && let Some(upgraded) = handler(stream).await
+            {
+                drop(acceptor.accept(upgraded).await);
+            }
+        });
+        Ok(addr)
+    }
+
+    #[tokio::test]
+    async fn upgrades_imap_ldap_and_mysql_tls_handshakes() -> Result<(), Box<dyn core::error::Error>>
+    {
+        let pair = rcgen::generate_simple_self_signed(vec![String::from("127.0.0.1")])?;
+        let key_der = rustls::pki_types::PrivateKeyDer::try_from(pair.signing_key.serialize_der())
+            .map_err(|e| format!("key der: {e}"))?;
+        let srv_cfg = Arc::new(
+            rustls::ServerConfig::builder_with_provider(shared_crypto_provider())
+                .with_safe_default_protocol_versions()?
+                .with_no_client_auth()
+                .with_single_cert(vec![pair.cert.der().clone()], key_der)?,
+        );
+
+        let imap_addr = spawn_upgrade_server(Arc::clone(&srv_cfg), |mut s| async move {
+            (s.write_all(b"* OK Dovecot ready\r\n").await.is_ok()
+                && s.read(&mut [0_u8; 64]).await.is_ok()
+                && s.write_all(b"a001 OK Begin TLS\r\n").await.is_ok())
+            .then_some(s)
+        })
+        .await?;
+        let imap_res = probe_endpoint(
+            imap_addr,
+            None,
+            WireProtocol::ImapStarttls,
+            Duration::from_secs(2),
+        )
+        .await?;
+
+        let ldap_addr = spawn_upgrade_server(Arc::clone(&srv_cfg), |mut s| async move {
+            let resp = [
+                0x30_u8, 0x0a, 0x02, 0x01, 0x01, 0x78, 0x05, 0x0a, 0x01, 0x00, 0x04, 0x00,
+            ];
+            (s.read(&mut [0_u8; 64]).await.is_ok() && s.write_all(&resp).await.is_ok()).then_some(s)
+        })
+        .await?;
+        let ldap_res = probe_endpoint(
+            ldap_addr,
+            None,
+            WireProtocol::LdapStarttls,
+            Duration::from_secs(2),
+        )
+        .await?;
+
+        let sql_addr = spawn_upgrade_server(srv_cfg, |mut s| async move {
+            let greeting: [u8; 32] = [
+                28, 0, 0, 0, 10, b'8', b'.', b'0', 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0x08, 0x08, 0, 0, 0, 0, 0, 0, 0,
+            ];
+            (s.write_all(&greeting).await.is_ok() && s.read_exact(&mut [0_u8; 36]).await.is_ok())
+                .then_some(s)
+        })
+        .await?;
+        let sql_res = probe_endpoint(
+            sql_addr,
+            None,
+            WireProtocol::MysqlSsl,
+            Duration::from_secs(2),
+        )
+        .await?;
+
+        if imap_res.protocol != "imap_starttls"
+            || ldap_res.protocol != "ldap_starttls"
+            || sql_res.protocol != "mysql_ssl"
+        {
+            return Err("unexpected protocol label".into());
         }
         Ok(())
     }

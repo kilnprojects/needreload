@@ -214,7 +214,11 @@ fn extract_artifact_uri(finding: &needreload_domain::Finding) -> &str {
     match &finding.details {
         FindingKind::DeletedFileDescriptor { path, .. }
         | FindingKind::StaleInodeOnDisk { path, .. }
-        | FindingKind::InvalidKeyPermissions { path, .. } => path.as_str(),
+        | FindingKind::InvalidKeyPermissions { path, .. }
+        | FindingKind::StaleSessionTicketKey { path, .. }
+        | FindingKind::StaleCrlOrTruststore { path, .. }
+        | FindingKind::SshCertificateAlert { path, .. }
+        | FindingKind::DiskArtifactMutatedAfterBoot { path, .. } => path.as_str(),
         FindingKind::ContainerBindMountFreeze(ev) => ev.container_target_path.as_str(),
         FindingKind::WireDiskCertMismatch(ev) => ev.disk_path.as_str(),
         FindingKind::PartialRotationMismatch { cert_path, .. } => cert_path.as_str(),
@@ -264,6 +268,14 @@ fn rule_description(rule_id: &str) -> &'static str {
         },
         "NR015" => "Certificate expired, not yet valid, or inside SC-081v3 critical/warning window",
         "NR016" => "TLS listener staples expired, soon-expiring, revoked, or stale OCSP response",
+        "NR017" => {
+            "TLS session ticket key (STEK) is over-permissive, malformed, or stale (PFS risk)"
+        },
+        "NR018" => "X.509 CRL or mTLS truststore has expired or is expiring soon",
+        "NR019" => "OpenSSH host or user certificate expired, not yet valid, or near expiry",
+        "NR020" => {
+            "Read-and-close daemon booted before on-disk cert/key/CRL/SSH artifact was updated"
+        },
         _ => "needreload finding",
     }
 }
@@ -304,6 +316,7 @@ mod tests {
         let metrics = render_openmetrics(&report)?;
         if !sarif.contains("\"NR015\"")
             || !sarif.contains("\"NR016\"")
+            || !sarif.contains("\"NR020\"")
             || !sarif.contains("needreload finding")
             || !metrics.contains("needreload_findings_by_rule")
         {
@@ -317,6 +330,7 @@ mod tests {
     fn sample_all_rule_findings() -> Vec<Finding> {
         let mut items = sample_tls_rule_kinds();
         items.extend(sample_process_and_secret_rule_kinds());
+        items.extend(sample_extended_rule_kinds());
         items
             .into_iter()
             .map(|(rule, details)| Finding {
@@ -448,6 +462,11 @@ mod tests {
                     location: String::from("proc:1:env:K"),
                 },
             ),
+        ]
+    }
+
+    fn sample_extended_rule_kinds() -> Vec<(&'static str, FindingKind)> {
+        vec![
             (
                 "NR015",
                 FindingKind::CertificateLifecycleAlert {
@@ -464,6 +483,42 @@ mod tests {
                     this_update_unix: 100,
                     next_update_unix: Some(200),
                     seconds_delta: -50,
+                },
+            ),
+            (
+                "NR017",
+                FindingKind::StaleSessionTicketKey {
+                    path: String::from("/etc/nginx/ticket.key"),
+                    age_secs: 900_000,
+                    mode: 0o600,
+                    detail: String::from("stale_forward_secrecy"),
+                },
+            ),
+            (
+                "NR018",
+                FindingKind::StaleCrlOrTruststore {
+                    path: String::from("/etc/ssl/mtls.crl"),
+                    seconds_delta: -10,
+                    issuer: String::from("CN=ca"),
+                    detail: String::from("crl_expired"),
+                },
+            ),
+            (
+                "NR019",
+                FindingKind::SshCertificateAlert {
+                    path: String::from("/etc/ssh/ssh_host_ed25519_key-cert.pub"),
+                    key_id: String::from("node-1"),
+                    seconds_delta: -5,
+                    detail: String::from("expired"),
+                },
+            ),
+            (
+                "NR020",
+                FindingKind::DiskArtifactMutatedAfterBoot {
+                    path: String::from("/etc/ssl/live.pem"),
+                    process_started_unix: 100,
+                    file_mtime_secs: 200,
+                    detail: String::from("cmdline"),
                 },
             ),
             (

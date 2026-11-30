@@ -8,6 +8,7 @@ use std::{
     fs,
     os::unix::fs::MetadataExt as _,
     path::{Path, PathBuf},
+    sync::OnceLock,
 };
 
 use memchr::{memchr, memmem};
@@ -120,6 +121,53 @@ pub fn scan_unit_for_secret(env_file: &Path, needle: &SecretNeedle<VerifiedDiges
 /// define `EnvironmentFile=`, plus `.service.d/*.conf` drop-ins.
 #[must_use]
 pub fn scan_systemd_unit_specs(unit_dirs: &[&Path]) -> Vec<SystemdUnitEnvSpec> {
+    scan_systemd_unit_specs_matching::<std::collections::hash_map::RandomState>(unit_dirs, None)
+}
+
+/// Scans `unit_dirs` for only the unit names listed in `target_units`.
+///
+/// Includes `.service.d/*.conf` drop-ins and instantiated `foo@.service` templates while
+/// skipping unused host units to minimize syscall and CPU overhead.
+#[must_use]
+pub fn scan_systemd_unit_specs_for<S: core::hash::BuildHasher>(
+    unit_dirs: &[&Path],
+    target_units: &HashSet<String, S>,
+) -> Vec<SystemdUnitEnvSpec> {
+    if target_units.is_empty() {
+        return Vec::new();
+    }
+    scan_systemd_unit_specs_matching(unit_dirs, Some(target_units))
+}
+
+#[inline]
+fn matching_target_units<'a, S: core::hash::BuildHasher>(
+    unit_name: &'a str,
+    filter: Option<&'a HashSet<String, S>>,
+) -> Vec<&'a str> {
+    let Some(targets) = filter else {
+        return vec![unit_name];
+    };
+    let mut matched = Vec::new();
+    if targets.contains(unit_name) {
+        matched.push(unit_name);
+    }
+    if let Some(prefix_at) = unit_name.strip_suffix(".service")
+        && prefix_at.ends_with('@')
+    {
+        for target in targets {
+            if target != unit_name && target.starts_with(prefix_at) && target.ends_with(".service")
+            {
+                matched.push(target.as_str());
+            }
+        }
+    }
+    matched
+}
+
+fn scan_systemd_unit_specs_matching<S: core::hash::BuildHasher>(
+    unit_dirs: &[&Path],
+    filter: Option<&HashSet<String, S>>,
+) -> Vec<SystemdUnitEnvSpec> {
     let mut by_unit: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
     let mut seen_dirs: HashSet<(u64, u64)> = HashSet::new();
     let mut seen_files: HashSet<(u64, u64)> = HashSet::new();
@@ -131,21 +179,7 @@ pub fn scan_systemd_unit_specs(unit_dirs: &[&Path]) -> Vec<SystemdUnitEnvSpec> {
         if !seen_dirs.insert((dir_meta.dev(), dir_meta.ino())) {
             continue;
         }
-        let Ok(entries) = fs::read_dir(dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            if name.ends_with(".service") {
-                collect_env_files_if_unseen(&path, name, &mut seen_files, &mut by_unit);
-            } else if name.ends_with(".service.d") && path.is_dir() {
-                let unit_name = name.trim_end_matches(".d");
-                collect_dropin_env_files(&path, unit_name, &mut seen_files, &mut by_unit);
-            }
-        }
+        scan_single_unit_dir(dir, filter, &mut seen_files, &mut by_unit);
     }
 
     by_unit
@@ -158,9 +192,39 @@ pub fn scan_systemd_unit_specs(unit_dirs: &[&Path]) -> Vec<SystemdUnitEnvSpec> {
         .collect()
 }
 
+fn scan_single_unit_dir<S: core::hash::BuildHasher>(
+    dir: &Path,
+    filter: Option<&HashSet<String, S>>,
+    seen_files: &mut HashSet<(u64, u64)>,
+    by_unit: &mut BTreeMap<String, Vec<PathBuf>>,
+) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if let Some(unit_name) = name.strip_suffix(".d") {
+            if unit_name.ends_with(".service") {
+                let targets = matching_target_units(unit_name, filter);
+                if !targets.is_empty() && path.is_dir() {
+                    collect_dropin_env_files(&path, &targets, seen_files, by_unit);
+                }
+            }
+        } else if name.ends_with(".service") {
+            let targets = matching_target_units(name, filter);
+            if !targets.is_empty() {
+                collect_env_files_if_unseen(&path, &targets, seen_files, by_unit);
+            }
+        }
+    }
+}
+
 fn collect_dropin_env_files(
     dropin_dir: &Path,
-    unit_name: &str,
+    unit_names: &[&str],
     seen_files: &mut HashSet<(u64, u64)>,
     by_unit: &mut BTreeMap<String, Vec<PathBuf>>,
 ) {
@@ -170,14 +234,14 @@ fn collect_dropin_env_files(
     for entry in confs.flatten() {
         let p = entry.path();
         if p.extension().is_some_and(|ext| ext == "conf") {
-            collect_env_files_if_unseen(&p, unit_name, seen_files, by_unit);
+            collect_env_files_if_unseen(&p, unit_names, seen_files, by_unit);
         }
     }
 }
 
 fn collect_env_files_if_unseen(
     path: &Path,
-    unit_name: &str,
+    unit_names: &[&str],
     seen_files: &mut HashSet<(u64, u64)>,
     by_unit: &mut BTreeMap<String, Vec<PathBuf>>,
 ) {
@@ -187,24 +251,42 @@ fn collect_env_files_if_unseen(
     if !meta.is_file() || !seen_files.insert((meta.dev(), meta.ino())) {
         return;
     }
-    collect_env_files_from_unit(path, unit_name, by_unit);
+    collect_env_files_from_unit(path, unit_names, by_unit);
 }
 
 fn collect_env_files_from_unit(
     path: &Path,
-    unit_name: &str,
+    unit_names: &[&str],
     by_unit: &mut BTreeMap<String, Vec<PathBuf>>,
 ) {
+    static ENV_FILE_FINDER: OnceLock<memmem::Finder<'static>> = OnceLock::new();
+    let finder = ENV_FILE_FINDER.get_or_init(|| memmem::Finder::new(b"EnvironmentFile"));
+
     let Ok(bytes) = crate::read_bounded_following(path, MAX_UNIT_BYTES) else {
         return;
     };
-    if memmem::find(&bytes, b"EnvironmentFile").is_none() {
+    if finder.find(&bytes).is_none() {
         return;
     }
     let Ok(text) = core::str::from_utf8(&bytes) else {
         return;
     };
-    let target = by_unit.entry(String::from(unit_name)).or_default();
+    let discovered = parse_environment_file_paths(text);
+    if discovered.is_empty() {
+        return;
+    }
+    for &unit_name in unit_names {
+        let target = by_unit.entry(String::from(unit_name)).or_default();
+        for pb in &discovered {
+            if !target.contains(pb) {
+                target.push(pb.clone());
+            }
+        }
+    }
+}
+
+fn parse_environment_file_paths(text: &str) -> Vec<PathBuf> {
+    let mut discovered = Vec::new();
     for line in text.lines() {
         let trimmed = line.trim();
         let Some((lhs, rest)) = trimmed.split_once('=') else {
@@ -214,12 +296,13 @@ fn collect_env_files_from_unit(
             let clean = rest.trim().trim_start_matches('-').trim_matches('"');
             if !clean.is_empty() {
                 let pb = PathBuf::from(clean);
-                if !target.contains(&pb) {
-                    target.push(pb);
+                if !discovered.contains(&pb) {
+                    discovered.push(pb);
                 }
             }
         }
     }
+    discovered
 }
 
 fn parse_nul_delimited_env_digests(raw: &[u8]) -> EnvDigestMap {
@@ -456,6 +539,22 @@ mod tests {
         if scan_proc_environ_for_secret(77, &proc_root, &needle) != vec![String::from("API_SECRET")]
         {
             return Err("proc environ secret scan missed API_SECRET".into());
+        }
+
+        fs::write(
+            etc_dir.join("ignored.service"),
+            b"[Service]\nEnvironmentFile=/etc/ignored.env\n",
+        )?;
+        let empty_filter: HashSet<String> = HashSet::new();
+        if !scan_systemd_unit_specs_for(&[etc_dir.as_path()], &empty_filter).is_empty() {
+            return Err("empty unit filter should skip scanning".into());
+        }
+        let wanted: HashSet<String> = core::iter::once(String::from("edge.service")).collect();
+        let filtered = scan_systemd_unit_specs_for(&[etc_dir.as_path()], &wanted);
+        if filtered.len() != 1
+            || filtered.first().map(|s| s.unit_name.as_str()) != Some("edge.service")
+        {
+            return Err("filtered scan should return only edge.service".into());
         }
         Ok(())
     }

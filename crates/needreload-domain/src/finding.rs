@@ -275,12 +275,23 @@ pub enum FindingKind {
         /// Subject summary.
         subject: String,
     },
+    /// TLS listener staples an expired, soon-expiring, or stale OCSP response (`NR016`).
+    StaleOcspStaple {
+        /// Socket endpoint stapling the OCSP response.
+        endpoint: String,
+        /// `thisUpdate` UNIX timestamp seconds from the stapled OCSP response.
+        this_update_unix: i64,
+        /// Optional `nextUpdate` UNIX timestamp seconds from the stapled OCSP response.
+        next_update_unix: Option<i64>,
+        /// Seconds remaining until `nextUpdate` (negative when already expired).
+        seconds_delta: i64,
+    },
 }
 
 /// Complete audit finding pairing root cause, process attribution, and safe remediation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Finding {
-    /// Deterministic rule code (`NR001..NR015`) stable across CLI, SARIF, and future UI.
+    /// Deterministic rule code (`NR001..NR016`) stable across CLI, SARIF, and future UI.
     pub rule_id: Cow<'static, str>,
     /// Severity level determining exit code and alert routing.
     pub severity: Severity,

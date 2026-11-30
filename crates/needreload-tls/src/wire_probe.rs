@@ -21,6 +21,7 @@ use tokio::{
     time::timeout,
 };
 use tokio_rustls::TlsConnector;
+use x509_parser::prelude::{ASN1Time, FromDer as _};
 
 use crate::{
     cert_disk::identity_from_der_chain,
@@ -58,6 +59,17 @@ impl WireProtocol {
     }
 }
 
+/// Parsed passive OCSP staple metadata captured during a TLS handshake.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OcspStapleInfo {
+    /// `thisUpdate` UNIX timestamp (seconds).
+    pub this_update_unix: i64,
+    /// Optional `nextUpdate` UNIX timestamp (seconds).
+    pub next_update_unix: Option<i64>,
+    /// True if any stapled `SingleResponse` reports `certStatus == revoked`.
+    pub is_revoked: bool,
+}
+
 /// Captured identity of the live certificate chain served over the network wire.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WireProbeOutcome {
@@ -71,14 +83,18 @@ pub struct WireProbeOutcome {
     pub cert: CertIdentity,
     /// True if server presented a non-self-signed leaf with chain length 1.
     pub incomplete_chain: bool,
+    /// Parsed metadata from any OCSP response stapled by the server, if present.
+    pub ocsp_staple: Option<OcspStapleInfo>,
 }
 
 /// Read-only passive verifier capturing the server's presented certificate chain without trusting
 /// it for application traffic — strictly used during wire inspection to extract expired or
 /// self-signed local certificates for comparison against disk.
+type CapturedTlsPayload = (Vec<CertificateDer<'static>>, Vec<u8>);
+
 #[derive(Debug)]
 struct CaptureWireChainVerifier {
-    captured: Mutex<Option<Vec<CertificateDer<'static>>>>,
+    captured: Mutex<Option<CapturedTlsPayload>>,
 }
 
 impl CaptureWireChainVerifier {
@@ -88,7 +104,7 @@ impl CaptureWireChainVerifier {
         }
     }
 
-    async fn take_chain(&self) -> Option<Vec<CertificateDer<'static>>> {
+    async fn take_capture(&self) -> Option<CapturedTlsPayload> {
         let mut guard = self.captured.lock().await;
         guard.take()
     }
@@ -100,7 +116,7 @@ impl ServerCertVerifier for CaptureWireChainVerifier {
         end_entity: &CertificateDer<'_>,
         intermediates: &[CertificateDer<'_>],
         _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
+        ocsp_response: &[u8],
         _now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
         let mut chain = Vec::with_capacity(intermediates.len().saturating_add(1));
@@ -109,7 +125,7 @@ impl ServerCertVerifier for CaptureWireChainVerifier {
             chain.push(mid.clone().into_owned());
         }
         if let Ok(mut guard) = self.captured.try_lock() {
-            *guard = Some(chain);
+            *guard = Some((chain, ocsp_response.to_vec()));
         }
         Ok(ServerCertVerified::assertion())
     }
@@ -235,21 +251,24 @@ async fn perform_tls_capture(
         .and_then(|bytes| core::str::from_utf8(bytes).ok())
         .map(String::from);
 
-    let chain = verifier
-        .take_chain()
-        .await
-        .ok_or_else(|| TlsInspectError::WireProbeFailed {
-            endpoint: Box::from(endpoint_label),
-            detail: Box::from("TLS handshake succeeded but server presented no certificates"),
-        })?;
+    let (chain, ocsp_raw) =
+        verifier
+            .take_capture()
+            .await
+            .ok_or_else(|| TlsInspectError::WireProbeFailed {
+                endpoint: Box::from(endpoint_label),
+                detail: Box::from("TLS handshake succeeded but server presented no certificates"),
+            })?;
 
     let (cert, incomplete_chain) = identity_from_der_chain(&chain, endpoint_label)?;
+    let ocsp_staple = parse_ocsp_staple_info(&ocsp_raw);
     Ok(WireProbeOutcome {
         endpoint: connect_addr,
         protocol: resolved_proto,
         alpn,
         cert,
         incomplete_chain,
+        ocsp_staple,
     })
 }
 
@@ -382,6 +401,139 @@ fn build_server_name(sni_override: Option<&str>, addr: SocketAddr) -> ServerName
     ServerName::IpAddress(addr.ip().into())
 }
 
+const ID_PKIX_OCSP_BASIC: [u8; 9] = [0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x01, 0x01];
+
+struct DerTlv<'a> {
+    tag: u8,
+    value: &'a [u8],
+    rest: &'a [u8],
+}
+
+fn parse_der_tlv(input: &[u8]) -> Option<DerTlv<'_>> {
+    let &tag = input.first()?;
+    let &len_byte = input.get(1)?;
+    let (len, hdr_len) = if len_byte < 0x80 {
+        (usize::from(len_byte), 2_usize)
+    } else {
+        let num_octets = usize::from(len_byte & 0x7f);
+        if num_octets == 0 || num_octets > 4 {
+            return None;
+        }
+        let len_slice = input.get(2..2_usize.saturating_add(num_octets))?;
+        let mut acc = 0_usize;
+        for &b in len_slice {
+            acc = acc.checked_shl(8)?.saturating_add(usize::from(b));
+        }
+        (acc, 2_usize.saturating_add(num_octets))
+    };
+    let end = hdr_len.checked_add(len)?;
+    let value = input.get(hdr_len..end)?;
+    let rest = input.get(end..)?;
+    Some(DerTlv { tag, value, rest })
+}
+
+fn extract_basic_ocsp_bytes(der: &[u8]) -> Option<&[u8]> {
+    let outer = parse_der_tlv(der)?;
+    if outer.tag != 0x30 {
+        return None;
+    }
+    let st = parse_der_tlv(outer.value)?;
+    if st.tag != 0x0a || st.value != [0] {
+        return None;
+    }
+    let wrap = parse_der_tlv(st.rest)?;
+    if wrap.tag != 0xa0 {
+        return None;
+    }
+    let rb = parse_der_tlv(wrap.value)?;
+    if rb.tag != 0x30 {
+        return None;
+    }
+    let oid = parse_der_tlv(rb.value)?;
+    if oid.tag != 0x06 || oid.value != ID_PKIX_OCSP_BASIC {
+        return None;
+    }
+    let oct = parse_der_tlv(oid.rest)?;
+    (oct.tag == 0x04).then_some(oct.value)
+}
+
+fn extract_ocsp_responses_seq(basic_der: &[u8]) -> Option<&[u8]> {
+    let basic = parse_der_tlv(basic_der)?;
+    if basic.tag != 0x30 {
+        return None;
+    }
+    let tbs = parse_der_tlv(basic.value)?;
+    if tbs.tag != 0x30 {
+        return None;
+    }
+    let first = parse_der_tlv(tbs.value)?;
+    let after_version = if first.tag == 0xa0 {
+        first.rest
+    } else {
+        tbs.value
+    };
+    let responder = parse_der_tlv(after_version)?;
+    let produced = parse_der_tlv(responder.rest)?;
+    if produced.tag != 0x18 && produced.tag != 0x17 {
+        return None;
+    }
+    let resp = parse_der_tlv(produced.rest)?;
+    (resp.tag == 0x30).then_some(resp.value)
+}
+
+fn parse_single_ocsp_response(single_val: &[u8]) -> Option<OcspStapleInfo> {
+    let cid = parse_der_tlv(single_val)?;
+    if cid.tag != 0x30 {
+        return None;
+    }
+    let status = parse_der_tlv(cid.rest)?;
+    let is_revoked = status.tag == 0xa1;
+    let (after_this, this_t) = ASN1Time::from_der(status.rest).ok()?;
+    let this_update_unix = this_t.timestamp();
+    let next_update_unix = match parse_der_tlv(after_this) {
+        Some(next) if next.tag == 0xa0 => ASN1Time::from_der(next.value)
+            .ok()
+            .map(|(_, nt)| nt.timestamp()),
+        _ => None,
+    };
+    Some(OcspStapleInfo {
+        this_update_unix,
+        next_update_unix,
+        is_revoked,
+    })
+}
+
+/// Parses passive RFC 6960 DER OCSP response timestamps and revocation flag without heap work.
+#[must_use]
+pub fn parse_ocsp_staple_info(der: &[u8]) -> Option<OcspStapleInfo> {
+    if der.is_empty() {
+        return None;
+    }
+    let basic = extract_basic_ocsp_bytes(der)?;
+    let mut cursor = extract_ocsp_responses_seq(basic)?;
+    let mut merged: Option<OcspStapleInfo> = None;
+
+    while let Some(elem) = parse_der_tlv(cursor) {
+        cursor = elem.rest;
+        if elem.tag != 0x30 {
+            continue;
+        }
+        let Some(entry) = parse_single_ocsp_response(elem.value) else {
+            continue;
+        };
+        merged = Some(merged.map_or(entry, |prev| OcspStapleInfo {
+            this_update_unix: prev.this_update_unix.max(entry.this_update_unix),
+            next_update_unix: match (prev.next_update_unix, entry.next_update_unix) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) | (None, Some(a)) => Some(a),
+                (None, None) => None,
+            },
+            is_revoked: prev.is_revoked || entry.is_revoked,
+        }));
+    }
+    merged
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -425,5 +577,104 @@ mod tests {
 
     const fn unreachable_fallback() -> SocketAddr {
         SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 443)
+    }
+
+    fn tlv(tag: u8, inner: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        let len = inner.len();
+        if len >= 0x80 {
+            out.push(0x81);
+        }
+        out.push(u8::try_from(len).unwrap_or(0));
+        out.extend_from_slice(inner);
+        out
+    }
+
+    fn build_synthetic_ocsp(status_tag: u8, this_gt: &[u8], next_gt: Option<&[u8]>) -> Vec<u8> {
+        let mut single_inner = tlv(0x30, &[0x05, 0x00]);
+        if status_tag == 0xa1 {
+            single_inner.extend_from_slice(&tlv(0xa1, &tlv(0x18, this_gt)));
+        } else {
+            single_inner.extend_from_slice(&[status_tag, 0x00]);
+        }
+        single_inner.extend_from_slice(&tlv(0x18, this_gt));
+        if let Some(nu) = next_gt {
+            single_inner.extend_from_slice(&tlv(0xa0, &tlv(0x18, nu)));
+        }
+        let responses = tlv(0x30, &tlv(0x30, &single_inner));
+        let mut tbs = tlv(0xa2, &[0x04, 0x01, 0xaa]);
+        tbs.extend_from_slice(&tlv(0x18, this_gt));
+        tbs.extend_from_slice(&responses);
+
+        let mut basic_inner = tlv(0x30, &tbs);
+        basic_inner.extend_from_slice(&[0x30, 0x00, 0x03, 0x01, 0x00]);
+        let basic = tlv(0x30, &basic_inner);
+
+        let mut rb_inner = tlv(0x06, &ID_PKIX_OCSP_BASIC);
+        rb_inner.extend_from_slice(&tlv(0x04, &basic));
+        let mut outer = vec![0x0a, 0x01, 0x00];
+        outer.extend_from_slice(&tlv(0xa0, &tlv(0x30, &rb_inner)));
+        tlv(0x30, &outer)
+    }
+
+    #[test]
+    fn parses_valid_revoked_and_malformed_ocsp_der() {
+        assert!(parse_ocsp_staple_info(&[]).is_none());
+        assert!(parse_ocsp_staple_info(&[0x30, 0x01, 0xff]).is_none());
+
+        let good = build_synthetic_ocsp(0x80, b"20200101000000Z", Some(b"20210101000000Z"));
+        let parsed = parse_ocsp_staple_info(&good);
+        assert!(matches!(
+            parsed,
+            Some(OcspStapleInfo {
+                this_update_unix: 1_577_836_800,
+                next_update_unix: Some(1_609_459_200),
+                is_revoked: false
+            })
+        ));
+
+        let revoked = build_synthetic_ocsp(0xa1, b"20220101000000Z", None);
+        let parsed_rev = parse_ocsp_staple_info(&revoked);
+        assert!(matches!(
+            parsed_rev,
+            Some(OcspStapleInfo {
+                next_update_unix: None,
+                is_revoked: true,
+                ..
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn captures_live_tls_stapled_ocsp_response() -> Result<(), Box<dyn core::error::Error>> {
+        let pair = rcgen::generate_simple_self_signed(vec![String::from("127.0.0.1")])?;
+        let ocsp_der = build_synthetic_ocsp(0x80, b"20200101000000Z", Some(b"20210101000000Z"));
+        let key_der = rustls::pki_types::PrivateKeyDer::try_from(pair.signing_key.serialize_der())
+            .map_err(|e| format!("key der: {e}"))?;
+        let server_cfg = rustls::ServerConfig::builder_with_provider(shared_crypto_provider())
+            .with_safe_default_protocol_versions()?
+            .with_no_client_auth()
+            .with_single_cert_with_ocsp(vec![pair.cert.der().clone()], key_der, ocsp_der)?;
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+
+        let srv = tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                drop(acceptor.accept(stream).await);
+            }
+        });
+        let outcome =
+            probe_endpoint(addr, None, WireProtocol::RawTls, Duration::from_secs(2)).await?;
+        srv.abort();
+        let expected = Some(OcspStapleInfo {
+            this_update_unix: 1_577_836_800,
+            next_update_unix: Some(1_609_459_200),
+            is_revoked: false,
+        });
+        if outcome.ocsp_staple != expected {
+            return Err("live TLS handshake did not capture stapled OCSP response".into());
+        }
+        Ok(())
     }
 }

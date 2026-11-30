@@ -2,7 +2,7 @@
 //! `systemd` `EnvironmentFile=`, disk X.509 metadata caches, and live wire TLS/STARTTLS probes.
 
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs,
     os::unix::fs::MetadataExt as _,
     path::{Path, PathBuf},
@@ -16,10 +16,10 @@ use needreload_domain::{
     Severity, WireVsDiskEvidence,
 };
 use needreload_linux::{
-    ProcessStartMap, TcpSocketEntry, check_mount_drift, compare_process_env_against_files,
-    inspect_pid_fds, inspect_process_context, parse_mountinfo_bytes, parse_proc_net_tcp,
-    read_bounded_nofollow, read_proc_environ_digests, scan_pid_maps, scan_scheduled_jobs,
-    scan_systemd_unit_specs, summarize_process_sockets,
+    OpenSecretFd, ProcessStartMap, TcpSocketEntry, check_mount_drift,
+    compare_process_env_against_files, inspect_pid_fds, inspect_process_context,
+    parse_mountinfo_bytes, parse_proc_net_tcp, read_bounded_nofollow, read_proc_environ_digests,
+    scan_pid_maps, scan_scheduled_jobs, scan_systemd_unit_specs_for, summarize_process_sockets,
 };
 use needreload_tls::{DiskCertCache, WireProtocol, inspect_private_key_file, probe_endpoint};
 use tokio::{sync::Semaphore, task::JoinSet};
@@ -51,13 +51,6 @@ pub async fn run_scan(cfg: &ScanConfig, host: &str) -> AppResult<ScanReport> {
     let cache = Arc::new(DiskCertCache::new());
 
     let socket_index = build_socket_inode_index(&cfg.proc_root);
-    let unit_dir_refs: Vec<&Path> = cfg.systemd_dirs.iter().map(PathBuf::as_path).collect();
-    let unit_specs = scan_systemd_unit_specs(&unit_dir_refs);
-    let unit_by_name: HashMap<String, _> = unit_specs
-        .into_iter()
-        .map(|spec| (spec.unit_name.clone(), spec))
-        .collect();
-
     let mut acc = ProcScanAccumulator::default();
 
     for target in &cfg.extra_wire_targets {
@@ -68,7 +61,8 @@ pub async fn run_scan(cfg: &ScanConfig, host: &str) -> AppResult<ScanReport> {
         });
     }
 
-    scan_proc_tree(cfg, &socket_index, &unit_by_name, &metrics, &mut acc);
+    scan_proc_tree(cfg, &socket_index, &metrics, &mut acc);
+    audit_observed_systemd_units(cfg, &mut acc);
 
     collect_extra_cert_paths(&cfg.extra_cert_paths, &mut acc.cert_paths);
     audit_cert_files(
@@ -80,7 +74,12 @@ pub async fn run_scan(cfg: &ScanConfig, host: &str) -> AppResult<ScanReport> {
         &mut acc.findings,
     )
     .await;
-    audit_key_files(&acc.key_paths, &mut acc.findings);
+    audit_key_files(
+        &acc.key_paths,
+        &acc.non_root_key_holders,
+        &acc.pid_uids,
+        &mut acc.findings,
+    );
     detect_draining_workers(
         &acc.start_map,
         &acc.tls_groups,
@@ -166,31 +165,7 @@ pub async fn run_verify_wire(
     }
 
     let policy = needreload_domain::ExpiryPolicy::default();
-    let status = policy.evaluate(
-        wire.cert.not_before_unix,
-        wire.cert.not_after_unix,
-        now_unix,
-    );
-    if let Some(alert) = expiry_to_finding_fields(status) {
-        findings.push(Finding {
-            rule_id: std::borrow::Cow::Borrowed("NR015"),
-            severity: alert.severity,
-            summary: format!(
-                "Live cert on {} {} (life={} permille)",
-                wire.endpoint, alert.label, alert.remaining_permille
-            ),
-            details: FindingKind::CertificateLifecycleAlert {
-                target: wire.endpoint.to_string(),
-                seconds_delta: alert.seconds_delta,
-                remaining_permille: alert.remaining_permille,
-                subject: wire.cert.subject,
-            },
-            process: None,
-            remediation: RemediationAction::RenewCertificate {
-                hint: Box::from("Renew certificate and reload serving daemon."),
-            },
-        });
-    }
+    append_wire_expiry_and_ocsp_findings(&wire, policy, now_unix, None, &mut findings);
 
     let elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
     Ok(ScanReport::build(
@@ -214,6 +189,13 @@ fn build_socket_inode_index(proc_root: &Path) -> HashMap<u64, TcpSocketEntry> {
     index
 }
 
+struct PendingSystemdPidCheck {
+    ctx: ProcessContext,
+    established_connections: usize,
+    secret_fds: Vec<OpenSecretFd>,
+    unit_name: String,
+}
+
 #[derive(Default)]
 struct ProcScanAccumulator {
     findings: Vec<Finding>,
@@ -223,18 +205,15 @@ struct ProcScanAccumulator {
     cert_paths: BTreeSet<PathBuf>,
     key_paths: BTreeSet<PathBuf>,
     wire_candidates: Vec<CandidateWireCheck>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum EnvSyncState {
-    Synchronized,
-    Drifted,
+    pid_uids: HashMap<u32, u32>,
+    observed_units: HashSet<String>,
+    pending_unit_checks: Vec<PendingSystemdPidCheck>,
+    non_root_key_holders: BTreeMap<PathBuf, Vec<ProcessContext>>,
 }
 
 fn scan_proc_tree(
     cfg: &ScanConfig,
     socket_index: &HashMap<u64, TcpSocketEntry>,
-    unit_by_name: &HashMap<String, needreload_linux::SystemdUnitEnvSpec>,
     metrics: &ScanMetrics,
     acc: &mut ProcScanAccumulator,
 ) {
@@ -255,71 +234,110 @@ fn scan_proc_tree(
         }
         metrics.processes_scanned.increment();
 
-        let fd_snap = inspect_pid_fds(pid, &cfg.proc_root, metrics);
+        let mut fd_snap = inspect_pid_fds(pid, &cfg.proc_root, metrics);
         let Some(proc_snap) = inspect_process_context(pid, &cfg.proc_root, fd_snap.total_open_fds)
         else {
             continue;
         };
         let ctx = proc_snap.ctx;
+        acc.pid_uids.insert(ctx.pid, ctx.uid);
         record_worker_generation(&ctx, proc_snap.start_time_ticks, &mut acc.start_map);
         check_nofile_headroom(&ctx, &mut acc.findings);
 
-        let env_state = check_systemd_env_drift(pid, cfg, &ctx, unit_by_name, &mut acc.findings);
         inspect_pid_mounts(pid, cfg, &ctx, metrics, &mut acc.findings);
-        inspect_pid_secret_fds(
-            &fd_snap,
-            &ctx,
-            cfg.probe_local_listeners,
-            env_state,
-            socket_index,
-            acc,
-        );
         inspect_pid_deleted_mmaps(pid, &cfg.proc_root, &ctx, &mut acc.findings);
+        let est_conns =
+            inspect_pid_secret_fds(&fd_snap, &ctx, cfg.probe_local_listeners, socket_index, acc);
+        if let Some(unit_name) = ctx.systemd_unit.clone() {
+            acc.observed_units.insert(unit_name.clone());
+            acc.pending_unit_checks.push(PendingSystemdPidCheck {
+                ctx,
+                established_connections: est_conns,
+                secret_fds: core::mem::take(&mut fd_snap.secret_fds),
+                unit_name,
+            });
+        }
     }
 }
 
-fn check_systemd_env_drift(
+fn audit_observed_systemd_units(cfg: &ScanConfig, acc: &mut ProcScanAccumulator) {
+    if acc.observed_units.is_empty() {
+        return;
+    }
+    let unit_dir_refs: Vec<&Path> = cfg.systemd_dirs.iter().map(PathBuf::as_path).collect();
+    let unit_specs = scan_systemd_unit_specs_for(&unit_dir_refs, &acc.observed_units);
+    let unit_by_name: HashMap<String, _> = unit_specs
+        .into_iter()
+        .map(|spec| (spec.unit_name.clone(), spec))
+        .collect();
+
+    for pending in &acc.pending_unit_checks {
+        let Some(spec) = unit_by_name.get(&pending.unit_name) else {
+            continue;
+        };
+        let Some(live_env) = read_proc_environ_digests(pending.ctx.pid, &cfg.proc_root) else {
+            continue;
+        };
+        let drifted = check_systemd_env_drift_for_spec(
+            pending.ctx.pid,
+            &pending.ctx,
+            spec,
+            &live_env,
+            &mut acc.findings,
+        );
+        if drifted && pending.established_connections > 0 {
+            for sfd in &pending.secret_fds {
+                let mutated_after_open = sfd
+                    .disk_mtime_secs
+                    .is_some_and(|dm| dm > sfd.open_mtime_secs);
+                if !mutated_after_open {
+                    push_pool_staleness_finding(
+                        sfd,
+                        &pending.ctx,
+                        pending.established_connections,
+                        &mut acc.findings,
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn check_systemd_env_drift_for_spec(
     pid: u32,
-    cfg: &ScanConfig,
     ctx: &ProcessContext,
-    unit_by_name: &HashMap<String, needreload_linux::SystemdUnitEnvSpec>,
+    spec: &needreload_linux::SystemdUnitEnvSpec,
+    live_env: &needreload_linux::EnvDigestMap,
     findings: &mut Vec<Finding>,
-) -> EnvSyncState {
-    let Some(unit_name) = &ctx.systemd_unit else {
-        return EnvSyncState::Synchronized;
-    };
-    let Some(spec) = unit_by_name.get(unit_name) else {
-        return EnvSyncState::Synchronized;
-    };
-    let Some(live_env) = read_proc_environ_digests(pid, &cfg.proc_root) else {
-        return EnvSyncState::Synchronized;
-    };
-    let mut state = EnvSyncState::Synchronized;
-    for drifted in compare_process_env_against_files(&live_env, spec) {
-        state = EnvSyncState::Drifted;
+) -> bool {
+    let mut is_drifted = false;
+    for drifted in compare_process_env_against_files(live_env, spec) {
+        is_drifted = true;
         let env_file = drifted.env_file;
         let keys = drifted.drifted_keys;
         findings.push(Finding {
             rule_id: std::borrow::Cow::Borrowed("NR011"),
             severity: Severity::High,
             summary: format!(
-                "PID {pid} ({unit_name}) environ diverged from EnvironmentFile {env_file} (keys: {})",
+                "PID {pid} ({}) environ diverged from EnvironmentFile {env_file} (keys: {})",
+                spec.unit_name,
                 keys.join(", ")
             ),
             details: FindingKind::EnvironmentFileDrift {
-                unit: unit_name.clone(),
+                unit: spec.unit_name.clone(),
                 env_file,
                 drifted_keys: keys,
             },
             process: Some(ctx.clone()),
             remediation: RemediationAction::RestartProcessOrRecreateContainer {
                 hint: Box::from(format!(
-                    "daemon-reload/SIGHUP cannot update env! Run: systemctl restart {unit_name}"
+                    "daemon-reload/SIGHUP cannot update env! Run: systemctl restart {}",
+                    spec.unit_name
                 )),
             },
         });
     }
-    state
+    is_drifted
 }
 
 fn record_worker_generation(ctx: &ProcessContext, start_ticks: u64, map: &mut ProcessStartMap) {
@@ -410,10 +428,9 @@ fn inspect_pid_secret_fds(
     fd_snap: &needreload_linux::OpenFdSnapshot,
     ctx: &ProcessContext,
     probe_local: bool,
-    env_state: EnvSyncState,
     socket_index: &HashMap<u64, TcpSocketEntry>,
     acc: &mut ProcScanAccumulator,
-) {
+) -> usize {
     let net_summary = summarize_process_sockets(&fd_snap.socket_inodes, socket_index);
     let holds_tls_material = fd_snap
         .secret_fds
@@ -439,7 +456,13 @@ fn inspect_pid_secret_fds(
                 primary_cert = Some(path);
             }
         } else if is_key_extension(&sfd.path) {
-            acc.key_paths.insert(path);
+            acc.key_paths.insert(path.clone());
+            if ctx.uid != 0 {
+                acc.non_root_key_holders
+                    .entry(path)
+                    .or_default()
+                    .push(ctx.clone());
+            }
         }
 
         classify_fd_drift(sfd, ctx, &mut acc.findings);
@@ -447,7 +470,6 @@ fn inspect_pid_secret_fds(
             sfd,
             ctx,
             net_summary.established_connections,
-            env_state,
             &mut acc.findings,
         );
     }
@@ -466,13 +488,10 @@ fn inspect_pid_secret_fds(
             });
         }
     }
+    net_summary.established_connections
 }
 
-fn classify_fd_drift(
-    sfd: &needreload_linux::OpenSecretFd,
-    ctx: &ProcessContext,
-    findings: &mut Vec<Finding>,
-) {
+fn classify_fd_drift(sfd: &OpenSecretFd, ctx: &ProcessContext, findings: &mut Vec<Finding>) {
     if sfd.is_deleted {
         let remediation = if ctx.container_id.is_some() {
             RemediationAction::RestartProcessOrRecreateContainer {
@@ -531,35 +550,43 @@ fn classify_fd_drift(
 }
 
 fn maybe_flag_pool_staleness(
-    sfd: &needreload_linux::OpenSecretFd,
+    sfd: &OpenSecretFd,
     ctx: &ProcessContext,
     established_connections: usize,
-    env_state: EnvSyncState,
     findings: &mut Vec<Finding>,
 ) {
     let mutated_after_open = sfd
         .disk_mtime_secs
         .is_some_and(|dm| dm > sfd.open_mtime_secs);
-    if established_connections > 0 && (env_state == EnvSyncState::Drifted || mutated_after_open) {
-        findings.push(Finding {
-            rule_id: std::borrow::Cow::Borrowed("NR012"),
-            severity: Severity::Medium,
-            summary: format!(
-                "PID {} ({}) has {established_connections} established TCP connection pools pre-dating update of {}",
-                ctx.pid, ctx.comm, sfd.path
-            ),
-            details: FindingKind::ConnectionPoolStaleRisk {
-                secret_path: sfd.path.clone(),
-                established_sockets: established_connections,
-            },
-            process: Some(ctx.clone()),
-            remediation: RemediationAction::RestartProcessOrRecreateContainer {
-                hint: Box::from(
-                    "Evict long-lived DB/gRPC/HTTP2 pools or trigger rolling restart so pooled sockets re-authenticate.",
-                ),
-            },
-        });
+    if established_connections > 0 && mutated_after_open {
+        push_pool_staleness_finding(sfd, ctx, established_connections, findings);
     }
+}
+
+fn push_pool_staleness_finding(
+    sfd: &OpenSecretFd,
+    ctx: &ProcessContext,
+    established_connections: usize,
+    findings: &mut Vec<Finding>,
+) {
+    findings.push(Finding {
+        rule_id: std::borrow::Cow::Borrowed("NR012"),
+        severity: Severity::Medium,
+        summary: format!(
+            "PID {} ({}) has {established_connections} established TCP connection pools pre-dating update of {}",
+            ctx.pid, ctx.comm, sfd.path
+        ),
+        details: FindingKind::ConnectionPoolStaleRisk {
+            secret_path: sfd.path.clone(),
+            established_sockets: established_connections,
+        },
+        process: Some(ctx.clone()),
+        remediation: RemediationAction::RestartProcessOrRecreateContainer {
+            hint: Box::from(
+                "Evict long-lived DB/gRPC/HTTP2 pools or trigger rolling restart so pooled sockets re-authenticate.",
+            ),
+        },
+    });
 }
 
 fn inspect_pid_deleted_mmaps(
@@ -669,7 +696,12 @@ async fn audit_cert_files(
     }
 }
 
-fn audit_key_files(key_paths: &BTreeSet<PathBuf>, findings: &mut Vec<Finding>) {
+fn audit_key_files(
+    key_paths: &BTreeSet<PathBuf>,
+    non_root_key_holders: &BTreeMap<PathBuf, Vec<ProcessContext>>,
+    pid_uids: &HashMap<u32, u32>,
+    findings: &mut Vec<Finding>,
+) {
     for path in key_paths {
         let Ok(summary) = inspect_private_key_file(path) else {
             continue;
@@ -694,6 +726,14 @@ fn audit_key_files(key_paths: &BTreeSet<PathBuf>, findings: &mut Vec<Finding>) {
                 },
             });
         }
+        check_non_root_key_reload_trap(
+            path,
+            &path_str,
+            &summary,
+            non_root_key_holders,
+            pid_uids,
+            findings,
+        );
         if summary.is_encrypted {
             findings.push(Finding {
                 rule_id: std::borrow::Cow::Borrowed("NR006"),
@@ -706,6 +746,51 @@ fn audit_key_files(key_paths: &BTreeSet<PathBuf>, findings: &mut Vec<Finding>) {
                 },
             });
         }
+    }
+}
+
+fn check_non_root_key_reload_trap(
+    key_path: &Path,
+    path_str: &str,
+    summary: &needreload_tls::KeyInspectionSummary,
+    non_root_key_holders: &BTreeMap<PathBuf, Vec<ProcessContext>>,
+    pid_uids: &HashMap<u32, u32>,
+    findings: &mut Vec<Finding>,
+) {
+    let Some(holders) = non_root_key_holders.get(key_path) else {
+        return;
+    };
+    let mut alerted_uids: HashSet<u32> = HashSet::new();
+    for ctx in holders {
+        if ctx.uid == summary.owner_uid || !alerted_uids.insert(ctx.uid) {
+            continue;
+        }
+        let world_readable = (summary.mode & 0o004) != 0;
+        let group_readable = ctx.gid == summary.owner_gid && (summary.mode & 0o040) != 0;
+        let root_master_reloads = ctx.ppid > 2 && pid_uids.get(&ctx.ppid).copied() == Some(0);
+        if world_readable || group_readable || root_master_reloads {
+            continue;
+        }
+        findings.push(Finding {
+            rule_id: std::borrow::Cow::Borrowed("NR008"),
+            severity: Severity::High,
+            summary: format!(
+                "Non-root PID {} ({}, uid={}) holds private key {path_str} owned by UID {} (mode {:#o}); reload fails with EACCES",
+                ctx.pid, ctx.comm, ctx.uid, summary.owner_uid, summary.mode
+            ),
+            details: FindingKind::InvalidKeyPermissions {
+                path: String::from(path_str),
+                mode: summary.mode,
+                detail: format!("unreadable_by_worker_uid_{}", ctx.uid),
+            },
+            process: Some(ctx.clone()),
+            remediation: RemediationAction::FixArtifactBeforeReload {
+                hint: Box::from(format!(
+                    "Run: chown {} {path_str} && chmod 0600 {path_str} (or reload via UID {} master)",
+                    ctx.uid, summary.owner_uid
+                )),
+            },
+        });
     }
 }
 
@@ -852,17 +937,28 @@ async fn probe_single_candidate(
             &wire,
             &disk_bundle.leaf,
             &disk_path.display().to_string(),
-            item.process,
+            item.process.clone(),
         ));
     }
 
+    append_wire_expiry_and_ocsp_findings(&wire, policy, now_unix, item.process, &mut out);
+    out
+}
+
+fn append_wire_expiry_and_ocsp_findings(
+    wire: &needreload_tls::WireProbeOutcome,
+    policy: needreload_domain::ExpiryPolicy,
+    now_unix: i64,
+    process: Option<ProcessContext>,
+    findings: &mut Vec<Finding>,
+) {
     let status = policy.evaluate(
         wire.cert.not_before_unix,
         wire.cert.not_after_unix,
         now_unix,
     );
     if let Some(alert) = expiry_to_finding_fields(status) {
-        out.push(Finding {
+        findings.push(Finding {
             rule_id: std::borrow::Cow::Borrowed("NR015"),
             severity: alert.severity,
             summary: format!(
@@ -873,15 +969,73 @@ async fn probe_single_candidate(
                 target: wire.endpoint.to_string(),
                 seconds_delta: alert.seconds_delta,
                 remaining_permille: alert.remaining_permille,
-                subject: wire.cert.subject,
+                subject: wire.cert.subject.clone(),
             },
             process: None,
             remediation: RemediationAction::RenewCertificate {
-                hint: Box::from("Renew and reload live serving daemon."),
+                hint: Box::from("Renew certificate and reload live serving daemon."),
             },
         });
     }
-    out
+    if let Some(staple) = wire.ocsp_staple {
+        append_ocsp_staple_finding(wire.endpoint, staple, now_unix, process, findings);
+    }
+}
+
+fn append_ocsp_staple_finding(
+    endpoint: std::net::SocketAddr,
+    staple: needreload_tls::OcspStapleInfo,
+    now_unix: i64,
+    process: Option<ProcessContext>,
+    findings: &mut Vec<Finding>,
+) {
+    let (severity, label, seconds_delta) = if staple.is_revoked {
+        (
+            Severity::Critical,
+            "REVOKED",
+            staple
+                .next_update_unix
+                .map_or(0, |nu| nu.saturating_sub(now_unix)),
+        )
+    } else if let Some(next_update) = staple.next_update_unix {
+        let delta = next_update.saturating_sub(now_unix);
+        if delta <= 0 {
+            (Severity::High, "EXPIRED", delta)
+        } else if delta <= 3_600 {
+            (Severity::Medium, "EXPIRING_SOON", delta)
+        } else {
+            return;
+        }
+    } else {
+        let age = now_unix.saturating_sub(staple.this_update_unix);
+        if age > 7 * 86_400 {
+            (
+                Severity::Medium,
+                "STALE_NO_NEXT_UPDATE",
+                0_i64.saturating_sub(age),
+            )
+        } else {
+            return;
+        }
+    };
+
+    findings.push(Finding {
+        rule_id: std::borrow::Cow::Borrowed("NR016"),
+        severity,
+        summary: format!(
+            "Wire endpoint {endpoint} staples {label} OCSP response (delta={seconds_delta}s)"
+        ),
+        details: FindingKind::StaleOcspStaple {
+            endpoint: endpoint.to_string(),
+            this_update_unix: staple.this_update_unix,
+            next_update_unix: staple.next_update_unix,
+            seconds_delta,
+        },
+        process,
+        remediation: RemediationAction::ReloadProcess {
+            hint: Box::from("Refresh OCSP staple cache and reload/restart TLS listener."),
+        },
+    });
 }
 
 fn build_wire_mismatch_finding(
@@ -1035,11 +1189,134 @@ fn is_env_extension(p: &str) -> bool {
 const fn is_standard_tls_port(port: u16) -> bool {
     matches!(
         port,
-        443 | 465 | 636 | 993 | 995 | 6379 | 6443 | 8443 | 10250
+        443 | 465
+            | 636
+            | 993
+            | 995
+            | 2379
+            | 2380
+            | 4317
+            | 5671
+            | 6379
+            | 6443
+            | 8443
+            | 8501
+            | 8502
+            | 8883
+            | 9093
+            | 10250
     )
 }
 
 #[inline]
 fn short_hex(s: &str) -> &str {
     s.get(..12).unwrap_or(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use needreload_domain::ExpiryPolicy;
+    use needreload_tls::OcspStapleInfo;
+
+    fn sample_ctx(pid: u32, parent_pid: u32, uid: u32, gid: u32) -> ProcessContext {
+        ProcessContext {
+            pid,
+            ppid: parent_pid,
+            uid,
+            gid,
+            comm: String::from("worker"),
+            cmdline_preview: String::from("/usr/bin/worker"),
+            systemd_unit: None,
+            container_id: None,
+            runtime_kind: String::from("host"),
+            nofile_usage: None,
+        }
+    }
+
+    #[test]
+    fn non_root_key_reload_check_handles_eacces_and_root_master() {
+        let key_path = PathBuf::from("/etc/ssl/private/app.key");
+        let summary = needreload_tls::KeyInspectionSummary {
+            spki_sha256_hex: None,
+            is_encrypted: false,
+            mode: 0o600,
+            owner_uid: 0,
+            owner_gid: 0,
+            mtime_secs: 100,
+        };
+        let mut holders: BTreeMap<PathBuf, Vec<ProcessContext>> = BTreeMap::new();
+        holders.insert(
+            key_path.clone(),
+            vec![sample_ctx(200, 1, 1000, 1000), sample_ctx(301, 300, 33, 33)],
+        );
+        let mut pid_uids = HashMap::new();
+        pid_uids.insert(300, 0);
+
+        let mut findings = Vec::new();
+        check_non_root_key_reload_trap(
+            &key_path,
+            "/etc/ssl/private/app.key",
+            &summary,
+            &holders,
+            &pid_uids,
+            &mut findings,
+        );
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings.first().map(|f| f.rule_id.as_ref()), Some("NR008"));
+        assert_eq!(
+            findings
+                .first()
+                .and_then(|f| f.process.as_ref())
+                .map(|p| p.pid),
+            Some(200)
+        );
+    }
+
+    #[test]
+    fn flags_expired_soon_revoked_and_stale_ocsp_staples() {
+        let ep: std::net::SocketAddr = "127.0.0.1:443"
+            .parse()
+            .unwrap_or_else(|_| std::net::SocketAddr::from(([127, 0, 0, 1], 443)));
+        let mut findings = Vec::new();
+        let now = 2_000_000_000_i64;
+        let cases = [
+            OcspStapleInfo {
+                this_update_unix: now.saturating_sub(100),
+                next_update_unix: Some(now.saturating_sub(5)),
+                is_revoked: false,
+            },
+            OcspStapleInfo {
+                this_update_unix: now.saturating_sub(100),
+                next_update_unix: Some(now.saturating_add(600)),
+                is_revoked: false,
+            },
+            OcspStapleInfo {
+                this_update_unix: now.saturating_sub(100),
+                next_update_unix: Some(now.saturating_add(86_400)),
+                is_revoked: true,
+            },
+            OcspStapleInfo {
+                this_update_unix: now.saturating_sub(8 * 86_400),
+                next_update_unix: None,
+                is_revoked: false,
+            },
+            OcspStapleInfo {
+                this_update_unix: now.saturating_sub(100),
+                next_update_unix: Some(now.saturating_add(86_400)),
+                is_revoked: false,
+            },
+        ];
+        for staple in cases {
+            append_ocsp_staple_finding(ep, staple, now, None, &mut findings);
+        }
+        assert_eq!(findings.len(), 4);
+        assert!(is_standard_tls_port(2379));
+        assert!(is_standard_tls_port(4317));
+        assert!(is_standard_tls_port(5671));
+        assert!(is_standard_tls_port(8501));
+        assert!(is_standard_tls_port(8883));
+        assert!(is_standard_tls_port(9093));
+        let _ = ExpiryPolicy::default();
+    }
 }

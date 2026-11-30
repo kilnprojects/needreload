@@ -360,7 +360,27 @@ fn read_bounded_tls_file(path: &Path, max_bytes: usize) -> TlsInspectResult<Zero
         detail: format!("open errno {}", err.raw_os_error()).into_boxed_str(),
     })?;
     let mut file = fs::File::from(fd);
-    let mut buf = Zeroizing::new(Vec::new());
+    let cap_hint = match file.metadata() {
+        Ok(meta) => {
+            let max_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+            if meta.is_file() && meta.len() > max_u64 {
+                return Err(TlsInspectError::IoFailed {
+                    path: path.display().to_string().into_boxed_str(),
+                    detail: format!("exceeded max read cap of {max_bytes} bytes").into_boxed_str(),
+                });
+            }
+            if meta.len() > 0 {
+                usize::try_from(meta.len())
+                    .unwrap_or(max_bytes)
+                    .min(max_bytes)
+                    .saturating_add(1)
+            } else {
+                max_bytes.min(1024)
+            }
+        },
+        Err(_) => max_bytes.min(1024),
+    };
+    let mut buf = Zeroizing::new(Vec::with_capacity(cap_hint));
     let limit = u64::try_from(max_bytes)
         .unwrap_or(u64::MAX)
         .saturating_add(1);

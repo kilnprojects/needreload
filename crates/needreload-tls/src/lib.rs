@@ -15,4 +15,4 @@ pub use cert_disk::{
     read_bounded_cert_chain_ders, verify_cert_and_key_pair,
 };
 pub use error::{TlsInspectError, TlsInspectResult};
-pub use wire_probe::{WireProbeOutcome, WireProtocol, probe_endpoint};
+pub use wire_probe::{OcspStapleInfo, WireProbeOutcome, WireProtocol, probe_endpoint};

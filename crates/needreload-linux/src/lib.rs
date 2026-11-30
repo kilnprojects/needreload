@@ -27,7 +27,7 @@ pub use cron::{DormantJobEntry, scan_scheduled_jobs};
 pub use environ::{
     DriftedEnvFile, EnvDigestMap, SystemdUnitEnvSpec, compare_process_env_against_files,
     hash_env_file_bounded, read_proc_environ_digests, scan_systemd_unit_specs,
-    scan_unit_for_secret,
+    scan_systemd_unit_specs_for, scan_unit_for_secret,
 };
 pub use error::{LinuxIoError, LinuxIoResult};
 pub use mountinfo::{BindMountEntry, check_mount_drift, parse_mountinfo_bytes};
@@ -75,7 +75,8 @@ pub fn read_bounded_following(path: &Path, max_bytes: usize) -> LinuxIoResult<Ze
         path: path.display().to_string().into_boxed_str(),
         errno: err.raw_os_error().unwrap_or(-1),
     })?;
-    if !meta.is_file() {
+    let max_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+    if !meta.is_file() || meta.len() > max_u64 {
         return Err(LinuxIoError::FileTooLarge {
             path: path.display().to_string().into_boxed_str(),
             max_bytes,
@@ -87,7 +88,7 @@ pub fn read_bounded_following(path: &Path, max_bytes: usize) -> LinuxIoResult<Ze
             errno: err.raw_os_error(),
         }
     })?;
-    read_bounded_file(std::fs::File::from(fd), path, max_bytes)
+    read_bounded_file_with_hint(std::fs::File::from(fd), path, max_bytes, Some(meta.len()))
 }
 
 /// Opens a regular file descriptor target (such as `/proc/<pid>/fd/<n>`, where the kernel entry is
@@ -114,15 +115,57 @@ pub fn read_bounded_proc_fd(path: &Path, max_bytes: usize) -> LinuxIoResult<Zero
             errno: err.raw_os_error(),
         }
     })?;
-    read_bounded_file(std::fs::File::from(fd), path, max_bytes)
+    read_bounded_file_with_hint(std::fs::File::from(fd), path, max_bytes, Some(meta.len()))
 }
 
 fn read_bounded_file(
-    mut file: std::fs::File,
+    file: std::fs::File,
     path: &Path,
     max_bytes: usize,
 ) -> LinuxIoResult<Zeroizing<Vec<u8>>> {
-    let mut buf = Zeroizing::new(Vec::new());
+    read_bounded_file_with_hint(file, path, max_bytes, None)
+}
+
+fn compute_read_capacity(
+    file: &std::fs::File,
+    path: &Path,
+    max_bytes: usize,
+    hint_len: Option<u64>,
+) -> LinuxIoResult<usize> {
+    let cap_from_len = |len: u64| -> usize {
+        if len > 0 {
+            usize::try_from(len)
+                .unwrap_or(max_bytes)
+                .min(max_bytes)
+                .saturating_add(1)
+        } else {
+            max_bytes.min(512)
+        }
+    };
+    if let Some(len) = hint_len {
+        return Ok(cap_from_len(len));
+    }
+    let Ok(meta) = file.metadata() else {
+        return Ok(max_bytes.min(512));
+    };
+    let max_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+    if meta.is_file() && meta.len() > max_u64 {
+        return Err(LinuxIoError::FileTooLarge {
+            path: path.display().to_string().into_boxed_str(),
+            max_bytes,
+        });
+    }
+    Ok(cap_from_len(meta.len()))
+}
+
+fn read_bounded_file_with_hint(
+    mut file: std::fs::File,
+    path: &Path,
+    max_bytes: usize,
+    hint_len: Option<u64>,
+) -> LinuxIoResult<Zeroizing<Vec<u8>>> {
+    let cap_hint = compute_read_capacity(&file, path, max_bytes, hint_len)?;
+    let mut buf = Zeroizing::new(Vec::with_capacity(cap_hint));
     let limit = u64::try_from(max_bytes)
         .unwrap_or(u64::MAX)
         .saturating_add(1);

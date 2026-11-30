@@ -1,12 +1,16 @@
 //! Safe `/proc/<pid>/fd` inspector separating deleted/stale credential FDs, socket inodes,
 //! and total FD counts for `RLIMIT_NOFILE` exhaustion telemetry.
 
-use std::{fs, os::unix::fs::MetadataExt as _, path::Path};
+use std::{
+    fs,
+    os::unix::{ffi::OsStrExt as _, fs::MetadataExt as _},
+    path::Path,
+};
 
 use needreload_domain::ScanMetrics;
 
 const DELETED_SUFFIX: &str = " (deleted)";
-const SOCKET_PREFIX: &str = "socket:[";
+const SOCKET_PREFIX: &[u8] = b"socket:[";
 
 /// Open credential, private key, keystore, or secret file descriptor tracked in a process.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,7 +60,15 @@ pub struct FdInspection {
 #[must_use]
 pub fn is_credential_or_tls_path(path: &str) -> bool {
     let bytes = path.as_bytes();
-    if bytes.starts_with(b"/dev/") || bytes.starts_with(b"/proc/") || bytes.starts_with(b"/sys/") {
+    if bytes.is_empty()
+        || bytes.starts_with(b"/dev/")
+        || bytes.starts_with(b"/proc/")
+        || bytes.starts_with(b"/sys/")
+        || bytes.starts_with(b"pipe:[")
+        || bytes.starts_with(b"anon_inode:")
+        || bytes.starts_with(b"socket:[")
+        || bytes.starts_with(b"/memfd:")
+    {
         return false;
     }
     let ext_ignored = Path::new(path)
@@ -83,41 +95,41 @@ fn is_system_ca_bundle(bytes: &[u8]) -> bool {
 
 #[inline]
 fn has_sensitive_extension(bytes: &[u8]) -> bool {
-    const EXTS: &[&[u8]] = &[
-        b".pem",
-        b".crt",
-        b".cer",
-        b".der",
-        b".key",
-        b".p12",
-        b".pfx",
-        b".jks",
-        b".keystore",
-        b".truststore",
-        b".jceks",
-        b".env",
-        b".kdbx",
-        b".jwt",
-    ];
-    EXTS.iter()
+    let Some(&last) = bytes.last() else {
+        return false;
+    };
+    let suffixes: &[&[u8]] = match last.to_ascii_lowercase() {
+        b'm' => &[b".pem"],
+        b't' => &[b".crt", b".jwt"],
+        b'r' => &[b".cer", b".der"],
+        b'y' => &[b".key"],
+        b'2' => &[b".p12"],
+        b'x' => &[b".pfx", b".kdbx"],
+        b's' => &[b".jks", b".jceks", b"/.pgpass"],
+        b'e' => &[b".keystore", b".truststore"],
+        b'v' => &[b".env"],
+        b'c' => &[b"/.netrc"],
+        b'n' => &[
+            b"/secrets.json",
+            b"/credentials.json",
+            b"/acme.json",
+            b"/auth.json",
+            b"/.docker/config.json",
+            b"/.vault-token",
+        ],
+        b'g' => &[b"/.kube/config", b"/kubeconfig"],
+        _ => &[],
+    };
+    suffixes
+        .iter()
         .any(|ext| ends_with_ignore_ascii_case(bytes, ext))
         || contains_ignore_ascii_case(bytes, b"/.env.")
-        || ends_with_ignore_ascii_case(bytes, b"/.netrc")
 }
 
 #[inline]
 fn has_sensitive_segment(bytes: &[u8]) -> bool {
     const SEGMENTS: &[&[u8]] = &[
         b"kubeconfig",
-        b"/.kube/config",
-        b"/tls.crt",
-        b"/tls.key",
-        b"/ca.crt",
-        b"/ca.pem",
-        b"/fullchain.pem",
-        b"/privkey.pem",
-        b"/chain.pem",
-        b"/cert.pem",
         b"/etc/letsencrypt/",
         b"/etc/ssl/private/",
         b"/etc/kubernetes/pki/",
@@ -128,8 +140,6 @@ fn has_sensitive_segment(bytes: &[u8]) -> bool {
         b"service-account",
         b"serviceaccount/",
         b"/var/run/secrets/",
-        b"secrets.json",
-        b"credentials.json",
     ];
     SEGMENTS
         .iter()
@@ -148,12 +158,32 @@ fn ends_with_ignore_ascii_case(haystack: &[u8], suffix: &[u8]) -> bool {
 
 #[inline]
 fn contains_ignore_ascii_case(haystack: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() || haystack.len() < needle.len() {
+    let Some(&first) = needle.first() else {
+        return false;
+    };
+    let needle_len = needle.len();
+    if haystack.len() < needle_len {
         return false;
     }
-    haystack
-        .windows(needle.len())
-        .any(|win| win.eq_ignore_ascii_case(needle))
+    let lo = first.to_ascii_lowercase();
+    let hi = first.to_ascii_uppercase();
+    let search_limit = haystack.len().saturating_sub(needle_len).saturating_add(1);
+    let mut offset = 0_usize;
+    while let Some(hay_slice) = haystack.get(offset..search_limit) {
+        let Some(rel) = memchr::memchr2(lo, hi, hay_slice) else {
+            return false;
+        };
+        let start = offset.saturating_add(rel);
+        let end = start.saturating_add(needle_len);
+        if haystack
+            .get(start..end)
+            .is_some_and(|win| win.eq_ignore_ascii_case(needle))
+        {
+            return true;
+        }
+        offset = start.saturating_add(1);
+    }
+    false
 }
 
 /// Inspects `/proc/<pid>/fd` (or a test fixture directory) cleanly without panicking on races.
@@ -167,36 +197,69 @@ pub fn inspect_pid_fds(pid: u32, proc_base: &Path, metrics: &ScanMetrics) -> Ope
     let Ok(entries) = fs::read_dir(&fd_dir) else {
         return snapshot;
     };
+    let mut fd_path_buf = fd_dir;
 
     for entry in entries.flatten() {
         snapshot.total_open_fds = snapshot.total_open_fds.saturating_add(1);
         metrics.fds_inspected.increment();
 
-        let fd_path = entry.path();
-        let Ok(raw_fd_name) = entry.file_name().into_string() else {
-            continue;
-        };
-        let Ok(fd_num) = raw_fd_name.parse::<i32>() else {
+        let raw_name = entry.file_name();
+        let Some(fd_num) = parse_ascii_i32(raw_name.as_bytes()) else {
             continue;
         };
 
-        let Ok(link_target) = fs::read_link(&fd_path) else {
+        fd_path_buf.push(&raw_name);
+        let link_res = fs::read_link(&fd_path_buf);
+        if let Ok(link_target) = link_res {
+            let raw_bytes = link_target.as_os_str().as_bytes();
+            if let Some(sock_ino) = parse_socket_inode_bytes(raw_bytes) {
+                snapshot.socket_inodes.push(sock_ino);
+            } else if !raw_bytes.starts_with(b"pipe:[")
+                && !raw_bytes.starts_with(b"anon_inode:")
+                && !raw_bytes.starts_with(b"/memfd:")
+                && let Some(secret_fd) =
+                    classify_link_target(fd_num, &link_target, &fd_path_buf, &root_dir)
+            {
+                snapshot.secret_fds.push(secret_fd);
+            }
+        } else {
             snapshot.unreadable_fds = snapshot.unreadable_fds.saturating_add(1);
-            continue;
-        };
-        let target_str = link_target.to_string_lossy();
-
-        if let Some(sock_ino) = parse_socket_inode(&target_str) {
-            snapshot.socket_inodes.push(sock_ino);
-            continue;
         }
-
-        if let Some(secret_fd) = classify_fd_target(fd_num, &target_str, &fd_path, &root_dir) {
-            snapshot.secret_fds.push(secret_fd);
-        }
+        let _ = fd_path_buf.pop();
     }
 
     snapshot
+}
+
+#[inline]
+fn classify_link_target(
+    fd_num: i32,
+    link_target: &Path,
+    proc_fd_path: &Path,
+    proc_root_dir: &Path,
+) -> Option<OpenSecretFd> {
+    if let Some(valid) = link_target.to_str() {
+        return classify_fd_target(fd_num, valid, proc_fd_path, proc_root_dir);
+    }
+    let lossy = link_target.to_string_lossy();
+    classify_fd_target(fd_num, &lossy, proc_fd_path, proc_root_dir)
+}
+
+#[inline]
+fn parse_ascii_i32(bytes: &[u8]) -> Option<i32> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut val = 0_i32;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        val = val
+            .checked_mul(10)?
+            .checked_add(i32::from(b.saturating_sub(b'0')))?;
+    }
+    Some(val)
 }
 
 fn classify_fd_target(
@@ -244,9 +307,27 @@ fn resolve_disk_target(clean_path: &str, proc_root_dir: &Path) -> Option<std::pa
 }
 
 #[inline]
+fn parse_socket_inode_bytes(target: &[u8]) -> Option<u64> {
+    let inner = target.strip_prefix(SOCKET_PREFIX)?.strip_suffix(b"]")?;
+    if inner.is_empty() {
+        return None;
+    }
+    let mut val = 0_u64;
+    for &b in inner {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        val = val
+            .checked_mul(10)?
+            .checked_add(u64::from(b.saturating_sub(b'0')))?;
+    }
+    Some(val)
+}
+
+#[cfg(test)]
+#[inline]
 fn parse_socket_inode(target: &str) -> Option<u64> {
-    let inner = target.strip_prefix(SOCKET_PREFIX)?.strip_suffix(']')?;
-    inner.parse::<u64>().ok()
+    parse_socket_inode_bytes(target.as_bytes())
 }
 
 #[cfg(test)]
@@ -255,31 +336,31 @@ mod tests {
 
     #[test]
     fn recognizes_tls_and_ignores_shared_libraries() {
-        assert!(is_credential_or_tls_path(
-            "/etc/letsencrypt/live/api/fullchain.pem"
-        ));
-        assert!(is_credential_or_tls_path("/app/secrets/tls.key"));
-        assert!(is_credential_or_tls_path("/etc/app/.env.production"));
-        assert!(is_credential_or_tls_path(
-            "/var/run/secrets/kubernetes.io/serviceaccount/token"
-        ));
-        assert!(is_credential_or_tls_path(
-            "/run/credentials/api.service/db_password"
-        ));
-        assert!(is_credential_or_tls_path("/run/secrets/api_signing_key"));
-        assert!(is_credential_or_tls_path(
-            "/etc/kubernetes/pki/apiserver.crt"
-        ));
-        assert!(!is_credential_or_tls_path(
-            "/etc/ssl/certs/ca-certificates.crt"
-        ));
-        assert!(!is_credential_or_tls_path(
-            "/etc/pki/tls/certs/ca-bundle.crt"
-        ));
-        assert!(!is_credential_or_tls_path(
-            "/usr/lib/x86_64-linux-gnu/libssl.so.3"
-        ));
-        assert!(!is_credential_or_tls_path("/dev/null"));
+        const CASES: &[(&str, bool)] = &[
+            ("/etc/letsencrypt/live/api/fullchain.pem", true),
+            ("/app/secrets/tls.key", true),
+            ("/etc/app/.env.production", true),
+            ("/var/run/secrets/kubernetes.io/serviceaccount/token", true),
+            ("/run/credentials/api.service/db_password", true),
+            ("/run/secrets/api_signing_key", true),
+            ("/etc/kubernetes/pki/apiserver.crt", true),
+            ("/etc/traefik/acme.json", true),
+            ("/root/.codex/auth.json", true),
+            ("/home/postgres/.pgpass", true),
+            ("/root/.docker/config.json", true),
+            ("/home/vault/.vault-token", true),
+            ("/srv/app/secrets/keystore.jceks", true),
+            ("/etc/ssl/certs/ca-certificates.crt", false),
+            ("/etc/pki/tls/certs/ca-bundle.crt", false),
+            ("/usr/lib/x86_64-linux-gnu/libssl.so.3", false),
+            ("/dev/null", false),
+            ("pipe:[12345]", false),
+            ("anon_inode:[eventfd]", false),
+            ("/memfd:jit-cache", false),
+        ];
+        for &(path, expected) in CASES {
+            assert_eq!(is_credential_or_tls_path(path), expected, "{path}");
+        }
     }
 
     #[test]

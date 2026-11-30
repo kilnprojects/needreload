@@ -221,6 +221,7 @@ fn extract_artifact_uri(finding: &needreload_domain::Finding) -> &str {
         FindingKind::EncryptedKeyReloadTrap { key_path } => key_path.as_str(),
         FindingKind::IncompleteCertChain { target, .. }
         | FindingKind::CertificateLifecycleAlert { target, .. } => target.as_str(),
+        FindingKind::StaleOcspStaple { endpoint, .. } => endpoint.as_str(),
         FindingKind::WorkerNofileExhaustion { .. } | FindingKind::StaleDrainingWorkers { .. } => {
             "/proc"
         },
@@ -262,6 +263,7 @@ fn rule_description(rule_id: &str) -> &'static str {
             "Compromised/rotated secret digest still active in live process, file, or cron job"
         },
         "NR015" => "Certificate expired, not yet valid, or inside SC-081v3 critical/warning window",
+        "NR016" => "TLS listener staples expired, soon-expiring, revoked, or stale OCSP response",
         _ => "needreload finding",
     }
 }
@@ -301,6 +303,7 @@ mod tests {
         let sarif = render_sarif_json(&report)?;
         let metrics = render_openmetrics(&report)?;
         if !sarif.contains("\"NR015\"")
+            || !sarif.contains("\"NR016\"")
             || !sarif.contains("needreload finding")
             || !metrics.contains("needreload_findings_by_rule")
         {
@@ -452,6 +455,15 @@ mod tests {
                     seconds_delta: -5,
                     remaining_permille: 0,
                     subject: String::from("CN=exp"),
+                },
+            ),
+            (
+                "NR016",
+                FindingKind::StaleOcspStaple {
+                    endpoint: String::from("127.0.0.1:443"),
+                    this_update_unix: 100,
+                    next_update_unix: Some(200),
+                    seconds_delta: -50,
                 },
             ),
             (

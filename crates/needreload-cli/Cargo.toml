@@ -1,0 +1,32 @@
+[package]
+name = "needreload-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Zero-blindspot CLI auditing Linux/container TLS reload drift, EnvironmentFile divergence, pre-SIGHUP safety, and zero-knowledge secret revocation"
+
+[[bin]]
+name = "needreload"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+clap = { workspace = true }
+mimalloc = { workspace = true }
+needreload-app = { workspace = true }
+needreload-domain = { workspace = true }
+needreload-tls = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+zeroize = { workspace = true }

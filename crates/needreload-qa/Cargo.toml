@@ -1,0 +1,38 @@
+[package]
+name = "needreload-qa"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Comprehensive E2E integration, protocol-wire, proptest, and security redaction test suite for needreload"
+publish = false
+autolib = false
+autobins = false
+autotests = false
+
+[[test]]
+name = "qa_suite"
+path = "tests/qa_suite.rs"
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+hex = { workspace = true }
+needreload-app = { workspace = true }
+needreload-domain = { workspace = true }
+needreload-linux = { workspace = true }
+needreload-tls = { workspace = true }
+proptest = { workspace = true }
+rcgen = { workspace = true }
+rustls = { workspace = true }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true }
+tokio-rustls = { workspace = true }
+tokio-util = { workspace = true }

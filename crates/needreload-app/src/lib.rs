@@ -1,0 +1,25 @@
+//! Hexagonal application orchestration layer shared between CLI (`needreload-cli`) and future
+//! UI/agent adapters.
+//!
+//! Strictly `#![forbid(unsafe_code)]` with bounded concurrency, cancellation-safe tasks,
+//! lock-free telemetry snapshots (`tokio::sync::watch`), and zero plaintext secret retention.
+
+#![forbid(unsafe_code)]
+
+pub mod config;
+pub mod doctor;
+pub mod engine;
+pub mod error;
+pub mod exporter;
+pub mod preflight;
+pub mod revoke;
+pub mod server;
+
+pub use config::{PreflightConfig, ScanConfig, ServeConfig, ServiceMode, WireTargetSpec};
+pub use doctor::{CapabilityFlags, DoctorReport, NamespaceScope, run_doctor};
+pub use engine::{run_scan, run_verify_wire};
+pub use error::{AppError, AppResult};
+pub use exporter::{render_openmetrics, render_sarif_json};
+pub use preflight::run_preflight;
+pub use revoke::{RevokeCheckConfig, run_revoke_check};
+pub use server::run_server;

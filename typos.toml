@@ -1,0 +1,33 @@
+[files]
+extend-exclude = [
+    "target/",
+    "fuzz/corpus/",
+    "fuzz/target/",
+    "fuzz/artifacts/",
+    "mutants.out*",
+    "dhat-heap.json",
+    "LICENSE-APACHE",
+]
+
+[default.extend-words]
+fdinfo = "fdinfo"
+mountinfo = "mountinfo"
+memfd = "memfd"
+pidfd = "pidfd"
+subpath = "subpath"
+certbot = "certbot"
+needreload = "needreload"
+needrestart = "needrestart"
+sighup = "sighup"
+nofile = "nofile"
+spki = "spki"
+pkcs = "pkcs"
+mTLS = "mTLS"
+starttls = "starttls"
+sarif = "sarif"
+samply = "samply"
+dhat = "dhat"
+miri = "miri"
+kani = "kani"
+verus = "verus"
+kilnprojects = "kilnprojects"

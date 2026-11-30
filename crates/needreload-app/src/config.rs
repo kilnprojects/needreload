@@ -1,0 +1,119 @@
+//! Strongly typed application configuration (`Parse, Don't Validate`).
+
+use std::{net::SocketAddr, path::PathBuf, time::Duration};
+
+use needreload_domain::ExpiryPolicy;
+use needreload_tls::WireProtocol;
+
+/// Target service profile used during `preflight` checks to catch daemon-specific reload traps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ServiceMode {
+    /// Standard TLS/config consumer rules.
+    #[default]
+    Generic,
+    /// PostgreSQL (`chmod 600` strict key enforcement + encrypted passphrase reload warning).
+    Postgresql,
+    /// Nginx (`RLIMIT_NOFILE` sensitivity + master/worker draining check).
+    Nginx,
+    /// Redis / Valkey (chain completeness `#7303` + encrypted key incompatibility).
+    Redis,
+    /// Envoy proxy (disk bundle integrity & chain completeness).
+    Envoy,
+    /// Apache Kafka / JVM (`JKS`/`PKCS12` key/chain completeness checks).
+    Kafka,
+}
+
+/// Explicit socket + optional disk cert expectation configured by operator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WireTargetSpec {
+    /// Target host:port socket address.
+    pub addr: SocketAddr,
+    /// Optional SNI hostname for multi-domain virtual hosts.
+    pub sni: Option<String>,
+    /// Optional path to expected on-disk leaf/fullchain PEM certificate.
+    pub expected_cert_path: Option<PathBuf>,
+    /// Wire negotiation protocol.
+    pub protocol: WireProtocol,
+}
+
+/// Runtime parameters governing `needreload scan`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanConfig {
+    /// Root path to Linux `procfs` (default `/proc`).
+    pub proc_root: PathBuf,
+    /// Host filesystem prefix used when comparing container bind mounts (default `/`).
+    pub host_fs_prefix: PathBuf,
+    /// Directories scanned for `systemd` `.service` units and `.d/*.conf` drop-ins.
+    pub systemd_dirs: Vec<PathBuf>,
+    /// Files or directories scanned for dormant `cron` jobs.
+    pub cron_roots: Vec<PathBuf>,
+    /// Additional explicit TLS certificate paths to audit directly on disk.
+    pub extra_cert_paths: Vec<PathBuf>,
+    /// Additional explicit wire socket probes + disk comparisons.
+    pub extra_wire_targets: Vec<WireTargetSpec>,
+    /// SC-081v3 relative & day-based expiration policy.
+    pub expiry_policy: ExpiryPolicy,
+    /// Per-socket connect + TLS handshake timeout.
+    pub probe_timeout: Duration,
+    /// Maximum concurrent async wire probes (`>= 1`).
+    pub max_concurrency: usize,
+    /// Whether to auto-probe local TLS-looking listening sockets discovered via
+    /// `/proc/net/tcp{,6}`.
+    pub probe_local_listeners: bool,
+    /// Whether to scan dormant scheduled jobs (`cron` / `systemd.timer`).
+    pub include_dormant_jobs: bool,
+}
+
+impl Default for ScanConfig {
+    fn default() -> Self {
+        Self {
+            proc_root: PathBuf::from("/proc"),
+            host_fs_prefix: PathBuf::from("/"),
+            systemd_dirs: vec![
+                PathBuf::from("/etc/systemd/system"),
+                PathBuf::from("/lib/systemd/system"),
+                PathBuf::from("/usr/lib/systemd/system"),
+            ],
+            cron_roots: vec![
+                PathBuf::from("/etc/crontab"),
+                PathBuf::from("/etc/cron.d"),
+                PathBuf::from("/var/spool/cron/crontabs"),
+            ],
+            extra_cert_paths: Vec::new(),
+            extra_wire_targets: Vec::new(),
+            expiry_policy: ExpiryPolicy::default(),
+            probe_timeout: Duration::from_millis(1500),
+            max_concurrency: 16,
+            probe_local_listeners: true,
+            include_dormant_jobs: true,
+        }
+    }
+}
+
+/// Configuration for `needreload preflight`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreflightConfig {
+    /// Certificate bundle PEM/DER path.
+    pub cert_path: PathBuf,
+    /// Private key PEM/DER path.
+    pub key_path: PathBuf,
+    /// Optional CA bundle PEM/DER path to verify cryptographic issuer signature.
+    pub ca_path: Option<PathBuf>,
+    /// Optional UID expected to read the private key (worker/daemon UID).
+    pub expected_owner_uid: Option<u32>,
+    /// Service-specific reload semantics check.
+    pub service_mode: ServiceMode,
+    /// SC-081v3 expiry policy.
+    pub expiry_policy: ExpiryPolicy,
+}
+
+/// Configuration for `needreload serve`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServeConfig {
+    /// TCP bind socket for `/metrics`, `/healthz`, and `/v1/report`.
+    pub listen_addr: SocketAddr,
+    /// Refresh scan cadence.
+    pub interval: Duration,
+    /// Underlying scan settings.
+    pub scan: ScanConfig,
+}

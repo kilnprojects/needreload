@@ -1,0 +1,177 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/needreload-domain",
+    "crates/needreload-linux",
+    "crates/needreload-tls",
+    "crates/needreload-app",
+    "crates/needreload-cli",
+    "crates/needreload-qa",
+    "crates/needreload-dhat",
+    "crates/needreload-bench",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99.0"
+authors = ["KilnProjects <kilnprojects@proton.me>"]
+license = "Apache-2.0"
+repository = "https://github.com/kilnprojects/needreload"
+readme = "README.md"
+keywords = ["tls", "certificates", "secrets", "linux", "kubernetes"]
+categories = ["command-line-utilities", "security", "network-programming"]
+
+[workspace.dependencies]
+# Core zero-overhead & cryptography
+arrayvec = { version = "0.7.9", default-features = false }
+hex = { version = "0.4.3", default-features = false, features = ["alloc"] }
+hmac = { version = "0.13.0", default-features = false }
+jiff = { version = "1.0.3", default-features = false, features = ["std"] }
+memchr = { version = "2.8.3", default-features = false }
+mimalloc = { version = "0.1.52", default-features = false }
+rustix = { version = "1.1.6", default-features = false, features = ["fs", "process", "std"] }
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "tls12", "std"] }
+rustls-pki-types = { version = "1.16.0", default-features = false, features = ["std"] }
+serde = { version = "1.0.229", default-features = false, features = ["derive", "alloc"] }
+serde_json = { version = "1.0.154", default-features = false, features = ["std"] }
+sha2 = { version = "0.11.2", default-features = false }
+subtle = { version = "2.6.1", default-features = false }
+thiserror = { version = "2.0.21", default-features = false }
+tokio = { version = "1.54.1", default-features = false, features = ["rt-multi-thread", "macros", "net", "time", "signal", "sync", "io-util"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
+tokio-util = { version = "0.7.20", default-features = false }
+tracing = { version = "0.1.44", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "env-filter", "std", "ansi"] }
+x509-parser = { version = "0.18.1", default-features = false, features = ["verify", "ring"] }
+zeroize = { version = "1.9.2", default-features = false, features = ["alloc", "derive"] }
+clap = { version = "4.6.10", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "env", "wrap_help"] }
+
+# Dev, fuzzing, property testing & profiling
+criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
+dhat = { version = "0.3.3", default-features = false }
+proptest = { version = "1.12.0", default-features = false, features = ["std"] }
+rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "ring", "pem"] }
+tempfile = { version = "3.27.0", default-features = false }
+
+# Internal workspace crates
+needreload-domain = { version = "0.1.0", path = "crates/needreload-domain" }
+needreload-linux = { version = "0.1.0", path = "crates/needreload-linux" }
+needreload-tls = { version = "0.1.0", path = "crates/needreload-tls" }
+needreload-app = { version = "0.1.0", path = "crates/needreload-app" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+future_incompatible = { level = "deny", priority = -1 }
+nonstandard_style = { level = "deny", priority = -1 }
+rust_2024_compatibility = { level = "deny", priority = -1 }
+keyword_idents = { level = "deny", priority = -1 }
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+unused_crate_dependencies = "deny"
+unused_lifetimes = "deny"
+unused_macro_rules = "deny"
+unused_qualifications = "deny"
+trivial_casts = "deny"
+trivial_numeric_casts = "deny"
+unfulfilled_lint_expectations = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(loom)', 'cfg(fuzzing)'] }
+
+[workspace.lints.rustdoc]
+broken_intra_doc_links = "deny"
+private_intra_doc_links = "deny"
+missing_crate_level_docs = "warn"
+invalid_codeblock_attributes = "deny"
+invalid_html_tags = "deny"
+bare_urls = "deny"
+
+[workspace.lints.clippy]
+correctness = { level = "deny", priority = -1 }
+suspicious = { level = "deny", priority = -1 }
+complexity = { level = "deny", priority = -1 }
+perf = { level = "deny", priority = -1 }
+style = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+
+# Cargo hygiene without noisy transitive duplicate-version failures (enforced cleanly by cargo-deny)
+wildcard_dependencies = "deny"
+negative_feature_names = "deny"
+redundant_feature_names = "deny"
+cargo_common_metadata = "warn"
+
+# Auditable suppressions (RFC 2383): bare #[allow(...)] is banned
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+
+# Zero-panic, zero-silenced-error, zero-stdout guarantees
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+panic_in_result_fn = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+exit = "deny"
+indexing_slicing = "deny"
+string_slice = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+dbg_macro = "deny"
+let_underscore_must_use = "deny"
+let_underscore_future = "deny"
+unused_result_ok = "deny"
+map_err_ignore = "deny"
+
+# Numeric safety
+cast_possible_truncation = "deny"
+cast_possible_wrap = "deny"
+cast_sign_loss = "deny"
+cast_precision_loss = "deny"
+cast_lossless = "deny"
+checked_conversions = "deny"
+float_cmp = "deny"
+float_cmp_const = "deny"
+lossy_float_literal = "deny"
+arithmetic_side_effects = "deny"
+debug_assert_with_mut_call = "deny"
+
+# Async & stack sympathy
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
+large_futures = "deny"
+future_not_send = "deny"
+arc_with_non_send_sync = "deny"
+
+# Complexity & function budgets (from clippy.toml)
+cognitive_complexity = "deny"
+too_many_lines = "deny"
+
+[profile.dev]
+opt-level = 0
+debug = "line-tables-only"
+split-debuginfo = "unpacked"
+incremental = true
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+overflow-checks = true
+
+[profile.release-debug]
+inherits = "release"
+strip = false
+debug = "line-tables-only"
+
+[profile.bench]
+inherits = "release"
+strip = false
+debug = "line-tables-only"
+lto = "thin"

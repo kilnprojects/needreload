@@ -1,0 +1,32 @@
+[package]
+name = "needreload-tls"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Bounded PEM/DER X.509 & SPKI key-match inspector plus multi-protocol active wire TLS/PostgreSQL/Redis/SMTP prober for needreload"
+
+[lints]
+workspace = true
+
+[dependencies]
+hex = { workspace = true }
+memchr = { workspace = true }
+needreload-domain = { workspace = true }
+rustix = { workspace = true }
+rustls = { workspace = true }
+rustls-pki-types = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-rustls = { workspace = true }
+x509-parser = { workspace = true }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+rcgen = { workspace = true }
+tempfile = { workspace = true }

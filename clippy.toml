@@ -1,0 +1,70 @@
+doc-valid-idents = [
+    "..",
+    "Kubernetes",
+    "Docker",
+    "containerd",
+    "systemd",
+    "PostgreSQL",
+    "Valkey",
+    "HAProxy",
+    "gRPC",
+    "OpenSSL",
+    "Rustls",
+    "PKCS",
+    "SPKI",
+    "SubjectPublicKeyInfo",
+    "SHA",
+    "HMAC",
+    "TLS",
+    "mTLS",
+    "STARTTLS",
+    "ALPN",
+    "HTTP",
+    "HTTPS",
+    "PEM",
+    "DER",
+    "SARIF",
+    "OpenMetrics",
+    "Inode",
+    "FileDescriptor",
+    "subPath",
+    "EnvironmentFile",
+    "memfd",
+    "pidfd",
+    "mountinfo",
+    "fdinfo",
+    "cgroup",
+    "O_NOFOLLOW",
+    "RLIMIT_NOFILE",
+    "SIGHUP",
+    "SIGTERM",
+    "SC-081v3",
+    "CVE-2024-48990",
+    "NeedReload",
+]
+
+cognitive-complexity-threshold = 15
+too-many-lines-threshold = 80
+too-many-arguments-threshold = 6
+type-complexity-threshold = 120
+enum-variant-size-threshold = 64
+too-large-for-stack = 128
+future-size-threshold = 4096
+max-struct-bools = 2
+max-fn-params-bools = 1
+
+avoid-breaking-exported-api = true
+msrv = "1.99.0"
+
+disallowed-types = [
+    { path = "std::sync::Mutex", reason = "Use tokio::sync::Mutex or atomics/watch channels; never hold blocking mutexes in async code or contend across cores" },
+    { path = "std::sync::RwLock", reason = "Use tokio::sync::RwLock or tokio::sync::watch snapshots" },
+    { path = "std::collections::LinkedList", reason = "Cache-hostile pointer chasing; use Vec, VecDeque, or ArrayVec" },
+]
+
+disallowed-methods = [
+    { path = "std::thread::sleep", reason = "Blocks OS/executor threads; use tokio::time::sleep in async tasks" },
+    { path = "std::mem::forget", reason = "Use ManuallyDrop and document ownership invariants explicitly" },
+    { path = "std::env::set_var", reason = "Mutates process-global environment unsafely in Rust 2024; pass explicit configuration structs" },
+    { path = "std::env::remove_var", reason = "Mutates process-global environment; pass explicit configuration structs" },
+]

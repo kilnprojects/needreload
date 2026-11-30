@@ -1,0 +1,51 @@
+[workspace]
+
+[package]
+name = "needreload-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+needreload-domain = { path = "../crates/needreload-domain" }
+needreload-linux = { path = "../crates/needreload-linux" }
+needreload-tls = { path = "../crates/needreload-tls" }
+
+[[bin]]
+name = "fuzz_mountinfo"
+path = "fuzz_targets/fuzz_mountinfo.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_proc_net"
+path = "fuzz_targets/fuzz_proc_net.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_pem_chain"
+path = "fuzz_targets/fuzz_pem_chain.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_proc_maps"
+path = "fuzz_targets/fuzz_proc_maps.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_proc_fd"
+path = "fuzz_targets/fuzz_proc_fd.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_cgroup"
+path = "fuzz_targets/fuzz_cgroup.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_secret"
+path = "fuzz_targets/fuzz_secret.rs"
+doc = false

@@ -1,0 +1,25 @@
+[package]
+name = "needreload-domain"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Core pure-domain types, Type-State blinded secret matching, SC-081v3 certificate policy, and aligned metrics for needreload"
+
+[lints]
+workspace = true
+
+[dependencies]
+arrayvec = { workspace = true }
+hex = { workspace = true }
+hmac = { workspace = true }
+serde = { workspace = true }
+sha2 = { workspace = true }
+subtle = { workspace = true }
+thiserror = { workspace = true }
+zeroize = { workspace = true }

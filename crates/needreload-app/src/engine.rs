@@ -825,7 +825,10 @@ fn maybe_flag_pool_staleness(
     let mutated_after_open = sfd
         .disk_mtime_secs
         .is_some_and(|dm| dm > sfd.open_mtime_secs);
-    if established_connections > 0 && mutated_after_open {
+    let inode_diverged = sfd
+        .current_disk_inode
+        .is_some_and(|disk_ino| disk_ino != sfd.open_inode);
+    if established_connections > 0 && (mutated_after_open || sfd.is_deleted || inode_diverged) {
         push_pool_staleness_finding(sfd, ctx, established_connections, findings);
     }
 }

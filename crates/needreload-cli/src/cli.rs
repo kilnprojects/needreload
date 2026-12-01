@@ -37,6 +37,7 @@ pub(crate) enum OutputFormat {
     /// GitHub Code Scanning / SARIF v2.1.0 report.
     Sarif,
     /// Prometheus / OpenMetrics exposition format.
+    #[value(alias = "openmetrics")]
     Metrics,
 }
 

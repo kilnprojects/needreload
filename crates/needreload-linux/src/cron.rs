@@ -6,13 +6,15 @@
 use std::{
     collections::HashSet,
     fs,
-    os::unix::fs::MetadataExt as _,
     path::{Path, PathBuf},
 };
 
 use needreload_domain::{ScanMetrics, SecretNeedle, VerifiedDigest};
 
-use crate::{environ::scan_unit_for_secret, proc_fd::is_credential_or_tls_path};
+use crate::{
+    environ::scan_unit_for_secret, os_runtime::extract_file_meta,
+    proc_fd::is_credential_or_tls_path,
+};
 
 const MAX_CRON_BYTES: usize = 128 * 1024;
 
@@ -76,7 +78,8 @@ fn collect_cron_root(
     let Ok(dir_meta) = fs::metadata(root) else {
         return;
     };
-    if !seen_dirs.insert((dir_meta.dev(), dir_meta.ino())) {
+    let dir_f = extract_file_meta(&dir_meta);
+    if !seen_dirs.insert((dir_f.dev, dir_f.ino)) {
         return;
     }
     let Ok(entries) = fs::read_dir(root) else {
@@ -100,7 +103,8 @@ fn inspect_cron_if_unseen(
     let Ok(meta) = fs::metadata(file_path) else {
         return;
     };
-    if !seen_files.insert((meta.dev(), meta.ino())) {
+    let mf = extract_file_meta(&meta);
+    if !seen_files.insert((mf.dev, mf.ino)) {
         return;
     }
     inspect_cron_file(file_path, secret_needle, metrics, out);
@@ -179,7 +183,8 @@ fn collect_systemd_timer_units(
     let Ok(dir_meta) = fs::metadata(root) else {
         return;
     };
-    if !seen_dirs.insert((dir_meta.dev(), dir_meta.ino())) {
+    let dir_f = extract_file_meta(&dir_meta);
+    if !seen_dirs.insert((dir_f.dev, dir_f.ino)) {
         return;
     }
     let Ok(entries) = fs::read_dir(root) else {

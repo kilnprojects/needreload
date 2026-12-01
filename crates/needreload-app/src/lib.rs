@@ -13,6 +13,11 @@ pub mod doctor;
 pub mod engine;
 pub mod error;
 pub mod exporter;
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "internal crate module: rustc unreachable_pub requires pub(crate) while clippy flags redundant_pub_crate"
+)]
+pub(crate) mod k8s_audit;
 pub mod preflight;
 pub mod revoke;
 pub mod server;

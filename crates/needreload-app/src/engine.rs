@@ -5,7 +5,6 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs,
     net::SocketAddr,
-    os::unix::fs::MetadataExt as _,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -18,10 +17,10 @@ use needreload_domain::{
 };
 use needreload_linux::{
     OpenSecretFd, ProcessStartMap, TcpSocketEntry, check_mount_drift,
-    compare_process_env_against_files, inspect_pid_fds, inspect_process_context,
-    is_system_ca_bundle_path, parse_mountinfo_bytes, parse_proc_net_tcp, read_bounded_nofollow,
-    read_proc_boot_time_secs, read_proc_environ_summary, scan_pid_maps, scan_scheduled_jobs,
-    scan_systemd_unit_specs_for, summarize_process_sockets,
+    compare_process_env_against_files, discover_native_nonlinux_processes, extract_file_meta,
+    inspect_pid_fds, inspect_process_context, is_system_ca_bundle_path, parse_mountinfo_bytes,
+    parse_proc_net_tcp, read_bounded_nofollow, read_proc_boot_time_secs, read_proc_environ_summary,
+    scan_pid_maps, scan_scheduled_jobs, scan_systemd_unit_specs_for, summarize_process_sockets,
 };
 use needreload_tls::{
     DiskCertCache, WireProtocol, check_leaf_cdp_revocation, inspect_private_key_file,
@@ -42,6 +41,7 @@ use crate::{
     },
     config::{ScanConfig, WireTargetSpec},
     error::AppResult,
+    k8s_audit::audit_live_k8s_cluster,
     preflight::expiry_to_finding_fields,
     telemetry::{
         TelemetryCollector, append_cdp_revocation_findings, audit_kube_files,
@@ -84,9 +84,11 @@ pub async fn run_scan(cfg: &ScanConfig, host: &str) -> AppResult<ScanReport> {
     }
 
     scan_proc_tree(cfg, &socket_index, &metrics, &mut acc);
+    scan_native_nonlinux_processes_into_acc(cfg, &metrics, &mut acc);
     let (san_to_disk, ssh_watch) =
         audit_host_and_proc_artifacts(cfg, &cache, now_unix, proc_boot_unix, &metrics, &mut acc)
             .await;
+    audit_live_k8s_cluster(cfg, now_unix, &mut acc.telemetry, &mut acc.findings).await;
 
     expand_multi_sni_candidates(
         &mut acc.wire_candidates,
@@ -411,6 +413,79 @@ fn scan_proc_tree(
         }
         metrics.processes_scanned.increment();
         inspect_single_pid(pid, cfg, socket_index, metrics, acc);
+    }
+}
+
+fn scan_native_nonlinux_processes_into_acc(
+    cfg: &ScanConfig,
+    metrics: &ScanMetrics,
+    acc: &mut ProcScanAccumulator,
+) {
+    if cfg.proc_root.exists() {
+        return;
+    }
+    for proc_info in discover_native_nonlinux_processes() {
+        metrics.processes_scanned.increment();
+        let ctx = ProcessContext {
+            pid: proc_info.pid,
+            ppid: proc_info.ppid,
+            uid: 0,
+            gid: 0,
+            comm: proc_info.comm.clone(),
+            cmdline_preview: proc_info.comm,
+            systemd_unit: None,
+            container_id: None,
+            runtime_kind: String::from("host_native"),
+            nofile_usage: None,
+        };
+        let mut first_cert: Option<PathBuf> = None;
+        for (path_str, deleted) in &proc_info.open_files {
+            if *deleted {
+                acc.findings.push(Finding {
+                    rule_id: std::borrow::Cow::Borrowed("NR001"),
+                    severity: Severity::High,
+                    summary: format!(
+                        "PID {} ({}) holds unlinked deleted artifact {}",
+                        ctx.pid, ctx.comm, path_str
+                    ),
+                    details: FindingKind::DeletedFileDescriptor {
+                        path: path_str.clone(),
+                        fd: -1,
+                        inode: 0,
+                    },
+                    process: Some(ctx.clone()),
+                    remediation: RemediationAction::RestartProcessOrRecreateContainer {
+                        hint: Box::from("Reload daemon to release deleted file descriptor."),
+                    },
+                });
+                continue;
+            }
+            let p = PathBuf::from(path_str);
+            if first_cert.is_none() && is_cert_extension(path_str) {
+                first_cert = Some(p.clone());
+            }
+            route_artifact_path(&p, path_str, &ctx, acc);
+        }
+        if cfg.probe_local_listeners {
+            for addr in proc_info.listening_addrs {
+                if (first_cert.is_some() || is_standard_tls_port(addr.port()))
+                    && acc.seen_wire_addrs.insert(addr)
+                {
+                    acc.wire_candidates.push(CandidateWireCheck {
+                        target: WireTargetSpec {
+                            addr,
+                            sni: None,
+                            expected_cert_path: first_cert.clone(),
+                            protocol: WireProtocol::Auto,
+                            client_auth: None,
+                        },
+                        process: Some(ctx.clone()),
+                        strict_tls_expected: first_cert.is_some()
+                            && is_standard_tls_port(addr.port()),
+                    });
+                }
+            }
+        }
     }
 }
 
@@ -969,10 +1044,11 @@ fn collect_extra_artifact_paths(paths: &[PathBuf], acc: &mut ProcScanAccumulator
         if !cur.is_dir() || depth >= MAX_EXTRA_DIR_DEPTH || visited_dirs.len() >= MAX_EXTRA_DIRS {
             continue;
         }
-        if let Ok(meta) = fs::metadata(&cur)
-            && !visited_dirs.insert((meta.dev(), meta.ino()))
-        {
-            continue;
+        if let Ok(meta) = fs::metadata(&cur) {
+            let mf = extract_file_meta(&meta);
+            if !visited_dirs.insert((mf.dev, mf.ino)) {
+                continue;
+            }
         }
         let Ok(entries) = fs::read_dir(&cur) else {
             continue;
@@ -1766,7 +1842,7 @@ async fn audit_dormant_jobs(
         }
         if is_env_extension(&job.referenced_artifact)
             && let Ok(meta) = fs::metadata(art_path)
-            && (meta.mode() & 0o077) != 0
+            && (extract_file_meta(&meta).mode & 0o077) != 0
         {
             findings.push(Finding {
                 rule_id: std::borrow::Cow::Borrowed("NR013"),

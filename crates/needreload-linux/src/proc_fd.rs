@@ -1,13 +1,11 @@
 //! Safe `/proc/<pid>/fd` inspector separating deleted/stale credential FDs, socket inodes,
 //! and total FD counts for `RLIMIT_NOFILE` exhaustion telemetry.
 
-use std::{
-    fs,
-    os::unix::{ffi::OsStrExt as _, fs::MetadataExt as _},
-    path::Path,
-};
+use std::{fs, path::Path};
 
 use needreload_domain::ScanMetrics;
+
+use crate::os_runtime::extract_file_meta;
 
 const DELETED_SUFFIX: &str = " (deleted)";
 const SOCKET_PREFIX: &[u8] = b"socket:[";
@@ -220,14 +218,16 @@ pub fn inspect_pid_fds(pid: u32, proc_base: &Path, metrics: &ScanMetrics) -> Ope
         metrics.fds_inspected.increment();
 
         let raw_name = entry.file_name();
-        let Some(fd_num) = parse_ascii_i32(raw_name.as_bytes()) else {
+        let name_str = raw_name.to_string_lossy();
+        let Some(fd_num) = parse_ascii_i32(name_str.as_bytes()) else {
             continue;
         };
 
         fd_path_buf.push(&raw_name);
         let link_res = fs::read_link(&fd_path_buf);
         if let Ok(link_target) = link_res {
-            let raw_bytes = link_target.as_os_str().as_bytes();
+            let target_str = link_target.to_string_lossy();
+            let raw_bytes = target_str.as_bytes();
             if let Some(sock_ino) = parse_socket_inode_bytes(raw_bytes) {
                 snapshot.socket_inodes.push(sock_ino);
             } else if !raw_bytes.starts_with(b"pipe:[")
@@ -293,14 +293,18 @@ fn classify_fd_target(
     }
 
     let open_meta = fs::metadata(proc_fd_path).ok()?;
-    let open_inode = open_meta.ino();
-    let open_mtime_secs = open_meta.mtime();
+    let open_fields = extract_file_meta(&open_meta);
+    let open_inode = open_fields.ino;
+    let open_mtime_secs = open_fields.mtime_secs;
 
     let disk_probe = resolve_disk_target(clean_path, proc_root_dir);
     let (current_disk_inode, disk_mtime_secs) = disk_probe
         .as_ref()
         .and_then(|p| fs::metadata(p).ok())
-        .map_or((None, None), |m| (Some(m.ino()), Some(m.mtime())));
+        .map_or((None, None), |m| {
+            let df = extract_file_meta(&m);
+            (Some(df.ino), Some(df.mtime_secs))
+        });
 
     Some(OpenSecretFd {
         fd: fd_num,

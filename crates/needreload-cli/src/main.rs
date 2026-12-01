@@ -31,6 +31,7 @@ use needreload_app::{
 };
 use needreload_domain::{ExpiryPolicy, RawInput, SecretNeedle, VerifiedDigest};
 use needreload_tls::resolve_wire_target;
+#[cfg(unix)]
 use tokio::signal::unix::{SignalKind, signal};
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
@@ -176,6 +177,9 @@ fn build_preflight_config(args: PreflightArgs) -> PreflightConfig {
 fn build_serve_config(args: ServeArgs) -> ServeConfig {
     let scan = ScanConfig {
         proc_root: args.proc_root,
+        k8s_api: args.k8s_api,
+        k8s_kubeconfig: args.k8s_kubeconfig,
+        k8s_namespaces: args.k8s_namespaces,
         ..ScanConfig::default()
     };
     ServeConfig {
@@ -240,6 +244,9 @@ fn build_scan_config(args: ScanArgs) -> CliResult<ScanConfig> {
         max_sni_probes_per_listener: args.max_sni_probes,
         kube_paths: args.kubeconfigs,
         audit_kubeconfigs: !args.no_kubeconfig,
+        k8s_api: args.k8s_api,
+        k8s_kubeconfig: args.k8s_kubeconfig,
+        k8s_namespaces: args.k8s_namespaces,
         ..ScanConfig::default()
     })
 }
@@ -281,23 +288,30 @@ fn parse_revoke_needle(args: &RevokeCheckArgs) -> CliResult<SecretNeedle<Verifie
 
 fn spawn_shutdown_listener(token: CancellationToken) {
     tokio::spawn(async move {
-        let mut sigterm = signal(SignalKind::terminate()).ok();
-        let mut sigint = signal(SignalKind::interrupt()).ok();
-        tokio::select! {
-            () = async {
-                if let Some(s) = &mut sigterm {
-                    s.recv().await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            } => {}
-            () = async {
-                if let Some(s) = &mut sigint {
-                    s.recv().await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            } => {}
+        #[cfg(unix)]
+        {
+            let mut sigterm = signal(SignalKind::terminate()).ok();
+            let mut sigint = signal(SignalKind::interrupt()).ok();
+            tokio::select! {
+                () = async {
+                    if let Some(s) = &mut sigterm {
+                        s.recv().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {}
+                () = async {
+                    if let Some(s) = &mut sigint {
+                        s.recv().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {}
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
         }
         token.cancel();
     });
@@ -305,9 +319,16 @@ fn spawn_shutdown_listener(token: CancellationToken) {
 
 fn resolve_hostname() -> String {
     let etc_hostname = PathBuf::from("/etc/hostname");
-    std::fs::read_to_string(etc_hostname)
-        .map(|s| s.trim().to_owned())
+    if let Ok(name) = std::fs::read_to_string(etc_hostname) {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            return String::from(trimmed);
+        }
+    }
+    std::env::var("HOSTNAME")
+        .or_else(|_| std::env::var("COMPUTERNAME"))
         .ok()
+        .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| String::from("localhost"))
 }
@@ -340,6 +361,9 @@ mod tests {
             max_sni_probes: 8,
             kubeconfigs: Vec::new(),
             no_kubeconfig: true,
+            k8s_api: false,
+            k8s_kubeconfig: None,
+            k8s_namespaces: Vec::new(),
         };
         let cfg = build_scan_config(args)?;
         if cfg.probe_timeout != Duration::from_millis(900)
@@ -410,6 +434,9 @@ mod tests {
             max_sni_probes: 0,
             kubeconfigs: Vec::new(),
             no_kubeconfig: true,
+            k8s_api: false,
+            k8s_kubeconfig: None,
+            k8s_namespaces: Vec::new(),
         }))))
         .await?;
         if scan_code != 0 {
@@ -466,6 +493,9 @@ mod tests {
             listen: "127.0.0.1:9108".parse()?,
             interval_secs: 1,
             proc_root,
+            k8s_api: false,
+            k8s_kubeconfig: None,
+            k8s_namespaces: Vec::new(),
         });
         if srv_cfg.interval != Duration::from_secs(5) {
             return Err("serve interval floor must be >= 5s".into());

@@ -13,6 +13,7 @@ pub mod cron;
 pub mod environ;
 pub mod error;
 pub mod mountinfo;
+pub mod os_runtime;
 pub mod proc_fd;
 pub mod proc_maps;
 pub mod proc_net;
@@ -32,6 +33,10 @@ pub use environ::{
 };
 pub use error::{LinuxIoError, LinuxIoResult};
 pub use mountinfo::{BindMountEntry, check_mount_drift, parse_mountinfo_bytes};
+pub use os_runtime::{
+    FileMetaFields, NativeOsProcess, discover_native_nonlinux_processes, extract_file_meta,
+    parse_macos_lsof_f_output, parse_windows_netstat_and_tasklist,
+};
 pub use proc_fd::{
     FdInspection, OpenFdSnapshot, OpenSecretFd, inspect_pid_fds, is_credential_or_tls_path,
     is_system_ca_bundle_path,
@@ -41,27 +46,56 @@ pub use proc_net::{
     ListeningSocket, ProcessNetSummary, TcpSocketEntry, TcpState, parse_proc_net_tcp,
     summarize_process_sockets,
 };
+#[cfg(unix)]
 use rustix::fs::{Mode, OFlags, open};
 use zeroize::Zeroizing;
 
-/// Returns the current process effective UID via `rustix` without direct libc wrappers.
+/// Returns the current process effective UID via `rustix` on Unix (or `0` on non-Unix).
 #[must_use]
 pub fn current_euid() -> u32 {
-    rustix::process::geteuid().as_raw()
+    #[cfg(unix)]
+    {
+        rustix::process::geteuid().as_raw()
+    }
+    #[cfg(not(unix))]
+    {
+        0
+    }
 }
 
-/// Safely opens a regular file without following trailing symlinks (`O_NOFOLLOW`) and reads at
-/// most `max_bytes`, returning `Zeroizing<Vec<u8>>` to avoid lingering secrets in freed heap pages.
+/// Safely opens a regular file without following trailing symlinks (`O_NOFOLLOW` on Unix;
+/// `symlink_metadata` reparse-point rejection on Windows) and reads at most `max_bytes`.
 ///
 /// # Errors
 /// Returns [`LinuxIoError`] if opening or reading fails, or if the file exceeds `max_bytes`.
 pub fn read_bounded_nofollow(path: &Path, max_bytes: usize) -> LinuxIoResult<Zeroizing<Vec<u8>>> {
-    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let fd = open(path, flags, Mode::empty()).map_err(|err| LinuxIoError::OpenFailed {
-        path: path.display().to_string().into_boxed_str(),
-        errno: err.raw_os_error(),
-    })?;
-    read_bounded_file(std::fs::File::from(fd), path, max_bytes)
+    #[cfg(unix)]
+    {
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let fd = open(path, flags, Mode::empty()).map_err(|err| LinuxIoError::OpenFailed {
+            path: path.display().to_string().into_boxed_str(),
+            errno: err.raw_os_error(),
+        })?;
+        read_bounded_file(std::fs::File::from(fd), path, max_bytes)
+    }
+    #[cfg(not(unix))]
+    {
+        let sym_meta = std::fs::symlink_metadata(path).map_err(|err| LinuxIoError::OpenFailed {
+            path: path.display().to_string().into_boxed_str(),
+            errno: err.raw_os_error().unwrap_or(-1),
+        })?;
+        if sym_meta.file_type().is_symlink() {
+            return Err(LinuxIoError::OpenFailed {
+                path: path.display().to_string().into_boxed_str(),
+                errno: -1,
+            });
+        }
+        let f = std::fs::File::open(path).map_err(|err| LinuxIoError::OpenFailed {
+            path: path.display().to_string().into_boxed_str(),
+            errno: err.raw_os_error().unwrap_or(-1),
+        })?;
+        read_bounded_file_with_hint(f, path, max_bytes, Some(sym_meta.len()))
+    }
 }
 
 /// Safely reads a regular file bounded to `max_bytes`, following system symlinks.
@@ -84,13 +118,24 @@ pub fn read_bounded_following(path: &Path, max_bytes: usize) -> LinuxIoResult<Ze
             max_bytes,
         });
     }
-    let fd = open(path, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty()).map_err(|err| {
-        LinuxIoError::OpenFailed {
+    #[cfg(unix)]
+    {
+        let fd = open(path, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty()).map_err(|err| {
+            LinuxIoError::OpenFailed {
+                path: path.display().to_string().into_boxed_str(),
+                errno: err.raw_os_error(),
+            }
+        })?;
+        read_bounded_file_with_hint(std::fs::File::from(fd), path, max_bytes, Some(meta.len()))
+    }
+    #[cfg(not(unix))]
+    {
+        let f = std::fs::File::open(path).map_err(|err| LinuxIoError::OpenFailed {
             path: path.display().to_string().into_boxed_str(),
-            errno: err.raw_os_error(),
-        }
-    })?;
-    read_bounded_file_with_hint(std::fs::File::from(fd), path, max_bytes, Some(meta.len()))
+            errno: err.raw_os_error().unwrap_or(-1),
+        })?;
+        read_bounded_file_with_hint(f, path, max_bytes, Some(meta.len()))
+    }
 }
 
 /// Opens a regular file descriptor target (such as `/proc/<pid>/fd/<n>`, where the kernel entry is
@@ -111,15 +156,27 @@ pub fn read_bounded_proc_fd(path: &Path, max_bytes: usize) -> LinuxIoResult<Zero
             max_bytes,
         });
     }
-    let fd = open(path, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty()).map_err(|err| {
-        LinuxIoError::OpenFailed {
+    #[cfg(unix)]
+    {
+        let fd = open(path, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty()).map_err(|err| {
+            LinuxIoError::OpenFailed {
+                path: path.display().to_string().into_boxed_str(),
+                errno: err.raw_os_error(),
+            }
+        })?;
+        read_bounded_file_with_hint(std::fs::File::from(fd), path, max_bytes, Some(meta.len()))
+    }
+    #[cfg(not(unix))]
+    {
+        let f = std::fs::File::open(path).map_err(|err| LinuxIoError::OpenFailed {
             path: path.display().to_string().into_boxed_str(),
-            errno: err.raw_os_error(),
-        }
-    })?;
-    read_bounded_file_with_hint(std::fs::File::from(fd), path, max_bytes, Some(meta.len()))
+            errno: err.raw_os_error().unwrap_or(-1),
+        })?;
+        read_bounded_file_with_hint(f, path, max_bytes, Some(meta.len()))
+    }
 }
 
+#[cfg(unix)]
 fn read_bounded_file(
     file: std::fs::File,
     path: &Path,

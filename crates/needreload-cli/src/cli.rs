@@ -218,6 +218,20 @@ pub(crate) struct ScanArgs {
     /// Disable automatic discovery of `/etc/kubernetes/*.conf` and `~/.kube/config`.
     #[arg(long, default_value_t = false)]
     pub no_kubeconfig: bool,
+
+    /// Audit live Kubernetes cluster `Secrets`, `ConfigMaps`, `Webhooks`, `APIServices`, and
+    /// `CRD` `caBundle`s via Kubernetes HTTPS REST API.
+    #[arg(long, default_value_t = false)]
+    pub k8s_api: bool,
+
+    /// Explicit kubeconfig path for `--k8s-api` (defaults to In-Cluster `ServiceAccount`,
+    /// `KUBECONFIG`, or `~/.kube/config`).
+    #[arg(long, value_name = "PATH")]
+    pub k8s_kubeconfig: Option<PathBuf>,
+
+    /// Filter `--k8s-api` cluster audit to specific namespace(s) (repeatable).
+    #[arg(long = "k8s-namespace", value_name = "NS")]
+    pub k8s_namespaces: Vec<String>,
 }
 
 /// Arguments for `needreload verify-wire`.
@@ -328,6 +342,19 @@ pub(crate) struct ServeArgs {
     /// Custom `/proc` path.
     #[arg(long, default_value = "/proc")]
     pub proc_root: PathBuf,
+
+    /// Audit live Kubernetes cluster `Secrets`, `ConfigMaps`, `Webhooks`, `APIServices`, and
+    /// `CRD` `caBundle`s in each exporter scrape interval.
+    #[arg(long, default_value_t = false)]
+    pub k8s_api: bool,
+
+    /// Explicit kubeconfig path for `--k8s-api`.
+    #[arg(long, value_name = "PATH")]
+    pub k8s_kubeconfig: Option<PathBuf>,
+
+    /// Filter `--k8s-api` exporter audit to specific namespace(s) (repeatable).
+    #[arg(long = "k8s-namespace", value_name = "NS")]
+    pub k8s_namespaces: Vec<String>,
 }
 
 /// Arguments for `needreload doctor`.

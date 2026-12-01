@@ -1,13 +1,13 @@
 //! Bounded inspectors for X.509 CRLs (`NR018`), TLS session ticket encryption keys (`NR017`),
 //! and OpenSSH host/user certificates (`NR019`) without external runtime dependencies.
 
-use std::{fs, os::unix::fs::MetadataExt as _, path::Path};
+use std::{fs, path::Path};
 
 use x509_parser::{pem::parse_x509_pem, prelude::*};
 
 use crate::{
-    cert_disk::read_bounded_tls_file,
     error::{TlsInspectError, TlsInspectResult},
+    fs_meta::{extract_tls_meta, read_bounded_tls_file},
 };
 
 const MAX_CRL_BYTES: usize = 4 * 1024 * 1024;
@@ -72,21 +72,33 @@ pub fn inspect_crl_file(path: &Path) -> TlsInspectResult<CrlInspectionSummary> {
     })?;
     let raw = read_bounded_tls_file(path, MAX_CRL_BYTES)?;
     let source = path.display().to_string();
+    inspect_crl_bytes(&raw, &source, extract_tls_meta(&meta).mtime_secs)
+}
+
+/// Inspects raw PEM or DER X.509 Certificate Revocation List bytes safely.
+///
+/// # Errors
+/// Returns [`TlsInspectError`] if X.509 CRL parsing fails.
+pub fn inspect_crl_bytes(
+    raw: &[u8],
+    source: &str,
+    mtime_secs: i64,
+) -> TlsInspectResult<CrlInspectionSummary> {
     let der_owned;
     let der_slice: &[u8] = if raw.windows(5).any(|w| w == b"-----") {
-        let (_, pem) = parse_x509_pem(&raw).map_err(|err| TlsInspectError::InvalidCertificate {
-            origin: Box::from(source.as_str()),
+        let (_, pem) = parse_x509_pem(raw).map_err(|err| TlsInspectError::InvalidCertificate {
+            origin: Box::from(source),
             detail: format!("invalid PEM CRL: {err}").into_boxed_str(),
         })?;
         der_owned = pem.contents;
         &der_owned
     } else {
-        &raw
+        raw
     };
 
     let (_, crl) = CertificateRevocationList::from_der(der_slice).map_err(|err| {
         TlsInspectError::InvalidCertificate {
-            origin: Box::from(source.as_str()),
+            origin: Box::from(source),
             detail: format!("invalid DER CRL: {err}").into_boxed_str(),
         }
     })?;
@@ -96,7 +108,7 @@ pub fn inspect_crl_file(path: &Path) -> TlsInspectResult<CrlInspectionSummary> {
         this_update_unix: crl.last_update().timestamp(),
         next_update_unix: crl.next_update().map(|t| t.timestamp()),
         revoked_count: crl.iter_revoked_certificates().count(),
-        mtime_secs: meta.mtime(),
+        mtime_secs,
     })
 }
 
@@ -111,14 +123,15 @@ pub fn inspect_session_ticket_key_file(
         path: path.display().to_string().into_boxed_str(),
         detail: err.to_string().into_boxed_str(),
     })?;
+    let m = extract_tls_meta(&meta);
     let raw = read_bounded_tls_file(path, MAX_TICKET_BYTES)?;
     let (is_valid_format, key_count) = classify_ticket_key_payload(&raw);
 
     Ok(TicketKeyInspectionSummary {
         byte_len: raw.len(),
         key_count,
-        mode: meta.mode() & 0o7777,
-        mtime_secs: meta.mtime(),
+        mode: m.mode,
+        mtime_secs: m.mtime_secs,
         is_valid_format,
     })
 }
@@ -182,7 +195,7 @@ pub fn inspect_ssh_cert_file(path: &Path) -> TlsInspectResult<SshCertInspectionS
                 detail: Box::from("invalid Base64 OpenSSH certificate payload"),
             }
         })?;
-        return parse_openssh_cert_blob(alg, &blob, meta.mtime(), path);
+        return parse_openssh_cert_blob(alg, &blob, extract_tls_meta(&meta).mtime_secs, path);
     }
 
     Err(TlsInspectError::InvalidCertificate {
@@ -295,7 +308,9 @@ const fn trim_ascii_ws(mut s: &[u8]) -> &[u8] {
     s
 }
 
-pub(crate) fn decode_base64_lines(input: &[u8]) -> Option<Vec<u8>> {
+/// Decodes standard Base64 payloads while tolerating embedded ASCII whitespace/newlines.
+#[must_use]
+pub fn decode_base64_lines(input: &[u8]) -> Option<Vec<u8>> {
     decode_b64_with(input, decode_b64_char)
 }
 

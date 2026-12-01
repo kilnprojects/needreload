@@ -61,7 +61,10 @@ fn parse_proc_stat_btime(bytes: &[u8]) -> Option<i64> {
 /// Converts kernel clock ticks since boot (`/proc/<pid>/stat` field 22) to UNIX seconds.
 #[must_use]
 pub fn ticks_to_unix_secs(boot_time_unix: i64, start_ticks: u64) -> i64 {
+    #[cfg(unix)]
     let hz = rustix::param::clock_ticks_per_second().max(1);
+    #[cfg(not(unix))]
+    let hz = 100_u64;
     let secs = start_ticks
         .checked_div(hz)
         .and_then(|s| i64::try_from(s).ok())

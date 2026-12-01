@@ -84,6 +84,13 @@ pub struct ScanConfig {
     pub kube_paths: Vec<PathBuf>,
     /// Auto-discover standard `/etc/kubernetes/*.conf` and `~/.kube/config` on native hosts.
     pub audit_kubeconfigs: bool,
+    /// Audit live Kubernetes cluster resources (`Secrets`, `ConfigMaps`, `Webhooks`,
+    /// `APIServices`, `CRDs`) over the Kubernetes REST API (`--k8s-api`).
+    pub k8s_api: bool,
+    /// Optional explicit kubeconfig path overriding In-Cluster `ServiceAccount` / default config.
+    pub k8s_kubeconfig: Option<PathBuf>,
+    /// Optional Kubernetes namespaces filter (empty scans all namespaces cluster-wide).
+    pub k8s_namespaces: Vec<String>,
 }
 
 impl Default for ScanConfig {
@@ -115,6 +122,9 @@ impl Default for ScanConfig {
             max_sni_probes_per_listener: 8,
             kube_paths: Vec::new(),
             audit_kubeconfigs: true,
+            k8s_api: false,
+            k8s_kubeconfig: None,
+            k8s_namespaces: Vec::new(),
         }
     }
 }

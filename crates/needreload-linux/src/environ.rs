@@ -6,7 +6,6 @@
 use std::{
     collections::{BTreeMap, HashSet},
     fs,
-    os::unix::fs::MetadataExt as _,
     path::{Path, PathBuf},
     sync::OnceLock,
 };
@@ -14,6 +13,8 @@ use std::{
 use memchr::{memchr, memmem};
 use needreload_domain::{SecretNeedle, VerifiedDigest, sha256_bytes};
 use zeroize::Zeroizing;
+
+use crate::os_runtime::extract_file_meta;
 
 /// Hard read cap (256 KiB) per process `environ` or `.env` file.
 const MAX_ENV_BYTES: usize = 256 * 1024;
@@ -193,7 +194,8 @@ fn scan_systemd_unit_specs_matching<S: core::hash::BuildHasher>(
         let Ok(dir_meta) = fs::metadata(dir) else {
             continue;
         };
-        if !seen_dirs.insert((dir_meta.dev(), dir_meta.ino())) {
+        let df = extract_file_meta(&dir_meta);
+        if !seen_dirs.insert((df.dev, df.ino)) {
             continue;
         }
         scan_single_unit_dir(dir, filter, &mut seen_files, &mut by_unit);
@@ -265,7 +267,8 @@ fn collect_env_files_if_unseen(
     let Ok(meta) = fs::metadata(path) else {
         return;
     };
-    if !meta.is_file() || !seen_files.insert((meta.dev(), meta.ino())) {
+    let mf = extract_file_meta(&meta);
+    if !meta.is_file() || !seen_files.insert((mf.dev, mf.ino)) {
         return;
     }
     collect_env_files_from_unit(path, unit_names, by_unit);

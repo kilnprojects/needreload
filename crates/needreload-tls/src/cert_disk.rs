@@ -1,18 +1,17 @@
 //! Bounded disk X.509 & private-key inspector with `(dev, ino, mtime_ns, size)` caching
 //! and cryptographic `SubjectPublicKeyInfo` (SPKI) key-pair verification.
 
-use std::{
-    collections::HashMap, fs, io::Read as _, os::unix::fs::MetadataExt as _, path::Path, sync::Arc,
-};
+use std::{collections::HashMap, fs, path::Path, sync::Arc};
 
 use needreload_domain::{CertIdentity, ScanMetrics, sha256_bytes};
-use rustix::fs::{Mode, OFlags, open};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject as _};
 use tokio::sync::Mutex;
 use x509_parser::{extensions::GeneralName, prelude::*};
-use zeroize::Zeroizing;
 
-use crate::error::{TlsInspectError, TlsInspectResult};
+use crate::{
+    error::{TlsInspectError, TlsInspectResult},
+    fs_meta::{extract_tls_meta, read_bounded_tls_file},
+};
 
 const MAX_CERT_BYTES: usize = 512 * 1024;
 const MAX_KEY_BYTES: usize = 128 * 1024;
@@ -117,12 +116,13 @@ impl DiskCertCache {
             path: path.display().to_string().into_boxed_str(),
             detail: err.to_string().into_boxed_str(),
         })?;
+        let m = extract_tls_meta(&meta);
         let key = FileMetaKey {
-            dev: meta.dev(),
-            ino: meta.ino(),
-            mtime_secs: meta.mtime(),
-            mtime_nsec: meta.mtime_nsec(),
-            size: meta.len(),
+            dev: m.dev,
+            ino: m.ino,
+            mtime_secs: m.mtime_secs,
+            mtime_nsec: m.mtime_nsec,
+            size: m.size,
         };
 
         {
@@ -165,14 +165,15 @@ pub fn inspect_pem_or_der_file(
     let earliest_intermediate = chain_intermediates_earliest_expiry(&ders);
     let embedded_key = detect_embedded_pem_key(&raw, path);
 
+    let m = extract_tls_meta(meta);
     Ok(ParsedCertBundle {
         leaf,
         earliest_intermediate,
         embedded_key,
         incomplete_chain,
-        mode: meta.mode() & 0o7777,
-        owner_uid: meta.uid(),
-        mtime_secs: meta.mtime(),
+        mode: m.mode,
+        owner_uid: m.uid,
+        mtime_secs: m.mtime_secs,
     })
 }
 
@@ -194,6 +195,41 @@ pub fn parse_cert_chain_bytes(
         });
     }
     identity_from_der_chain(&ders, source_name)
+}
+
+/// Lightweight parsed certificate chain summary without filesystem metadata fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedCertSummary {
+    /// Leaf certificate metadata.
+    pub leaf: CertIdentity,
+    /// Earliest expiring intermediate CA certificate inside the bundle (`2 <= chain_len <= 16`).
+    pub earliest_intermediate: Option<ChainMemberExpiry>,
+    /// True if leaf is non-self-signed and missing intermediate CAs (`chain_len == 1`).
+    pub incomplete_chain: bool,
+}
+
+/// Parses PEM bundle or DER bytes into a [`ParsedCertSummary`] cleanly in memory.
+///
+/// # Errors
+/// Returns [`TlsInspectError::InvalidCertificate`] if zero valid X.509 certificates are present.
+pub fn parse_cert_bundle_bytes(
+    raw: &[u8],
+    source_name: &str,
+) -> TlsInspectResult<ParsedCertSummary> {
+    let ders = extract_cert_ders(raw, source_name);
+    if ders.is_empty() {
+        return Err(TlsInspectError::InvalidCertificate {
+            origin: Box::from(source_name),
+            detail: Box::from("no PEM CERTIFICATE blocks or valid X.509 DER found"),
+        });
+    }
+    let (leaf, incomplete_chain) = identity_from_der_chain(&ders, source_name)?;
+    let earliest_intermediate = chain_intermediates_earliest_expiry(&ders);
+    Ok(ParsedCertSummary {
+        leaf,
+        earliest_intermediate,
+        incomplete_chain,
+    })
 }
 
 /// Converts already-extracted X.509 DER slices (from disk or wire handshake) into [`CertIdentity`].
@@ -294,13 +330,14 @@ pub fn inspect_private_key_file(path: &Path) -> TlsInspectResult<KeyInspectionSu
         derive_spki_hex_from_key_bytes(&raw, path)?
     };
 
+    let m = extract_tls_meta(&meta);
     Ok(KeyInspectionSummary {
         spki_sha256_hex,
         is_encrypted,
-        mode: meta.mode() & 0o7777,
-        owner_uid: meta.uid(),
-        owner_gid: meta.gid(),
-        mtime_secs: meta.mtime(),
+        mode: m.mode,
+        owner_uid: m.uid,
+        owner_gid: m.gid,
+        mtime_secs: m.mtime_secs,
     })
 }
 
@@ -390,6 +427,18 @@ fn detect_embedded_pem_key(raw: &[u8], path: &Path) -> Option<EmbeddedKeySummary
     })
 }
 
+/// Extracts SHA-256 hex digest of SubjectPublicKeyInfo from raw PEM/DER private key bytes without
+/// returning any secret key material (`None` when passphrase-encrypted).
+///
+/// # Errors
+/// Returns [`TlsInspectError::InvalidPrivateKey`] if private key DER parsing fails.
+pub fn spki_hex_from_key_bytes(raw: &[u8], origin: &str) -> TlsInspectResult<Option<String>> {
+    if is_encrypted_key_payload(raw) {
+        return Ok(None);
+    }
+    derive_spki_hex_from_key_bytes(raw, Path::new(origin))
+}
+
 fn derive_spki_hex_from_key_bytes(raw: &[u8], path: &Path) -> TlsInspectResult<Option<String>> {
     let key_der = PrivateKeyDer::from_pem_slice(raw)
         .or_else(|_| PrivateKeyDer::try_from(raw.to_vec()).map_err(ToOwned::to_owned))
@@ -437,58 +486,6 @@ fn extract_sans(cert: &X509Certificate<'_>) -> Vec<String> {
         }
     }
     out
-}
-
-pub(crate) fn read_bounded_tls_file(
-    path: &Path,
-    max_bytes: usize,
-) -> TlsInspectResult<Zeroizing<Vec<u8>>> {
-    let flags = OFlags::RDONLY | OFlags::CLOEXEC;
-    // Allow symlink-followed cert files like Let's Encrypt `live/domain/fullchain.pem ->
-    // ../../archive/...`, while capping reads cleanly to avoid OOM/IOPS pressure.
-    let fd = open(path, flags, Mode::empty()).map_err(|err| TlsInspectError::IoFailed {
-        path: path.display().to_string().into_boxed_str(),
-        detail: format!("open errno {}", err.raw_os_error()).into_boxed_str(),
-    })?;
-    let mut file = fs::File::from(fd);
-    let cap_hint = match file.metadata() {
-        Ok(meta) => {
-            let max_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
-            if meta.is_file() && meta.len() > max_u64 {
-                return Err(TlsInspectError::IoFailed {
-                    path: path.display().to_string().into_boxed_str(),
-                    detail: format!("exceeded max read cap of {max_bytes} bytes").into_boxed_str(),
-                });
-            }
-            if meta.len() > 0 {
-                usize::try_from(meta.len())
-                    .unwrap_or(max_bytes)
-                    .min(max_bytes)
-                    .saturating_add(1)
-            } else {
-                max_bytes.min(1024)
-            }
-        },
-        Err(_) => max_bytes.min(1024),
-    };
-    let mut buf = Zeroizing::new(Vec::with_capacity(cap_hint));
-    let limit = u64::try_from(max_bytes)
-        .unwrap_or(u64::MAX)
-        .saturating_add(1);
-    file.by_ref()
-        .take(limit)
-        .read_to_end(&mut buf)
-        .map_err(|err| TlsInspectError::IoFailed {
-            path: path.display().to_string().into_boxed_str(),
-            detail: err.to_string().into_boxed_str(),
-        })?;
-    if buf.len() > max_bytes {
-        return Err(TlsInspectError::IoFailed {
-            path: path.display().to_string().into_boxed_str(),
-            detail: format!("exceeded max read cap of {max_bytes} bytes").into_boxed_str(),
-        });
-    }
-    Ok(buf)
 }
 
 #[cfg(test)]

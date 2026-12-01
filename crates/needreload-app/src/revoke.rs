@@ -4,7 +4,6 @@
 use std::{
     collections::HashMap,
     fs,
-    os::unix::fs::MetadataExt as _,
     path::{Path, PathBuf},
 };
 
@@ -15,8 +14,8 @@ use needreload_domain::{
 };
 use needreload_linux::{
     environ::{scan_proc_environ_for_secret, scan_systemd_unit_specs, scan_unit_for_secret},
-    inspect_pid_fds, inspect_process_context, read_bounded_nofollow, read_bounded_proc_fd,
-    scan_scheduled_jobs,
+    extract_file_meta, inspect_pid_fds, inspect_process_context, read_bounded_nofollow,
+    read_bounded_proc_fd, scan_scheduled_jobs,
 };
 
 use crate::error::AppResult;
@@ -197,7 +196,8 @@ fn fd_contains_secret(
     if !meta.is_file() || meta.len() > max_u64 {
         return false;
     }
-    let key = (meta.dev(), meta.ino());
+    let meta_fields = extract_file_meta(&meta);
+    let key = (meta_fields.dev, meta_fields.ino);
     if let Some(&cached) = inode_cache.get(&key) {
         metrics.files_dedup_hits.increment();
         return cached;

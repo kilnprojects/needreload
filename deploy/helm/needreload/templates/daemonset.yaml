@@ -19,6 +19,7 @@ spec:
         prometheus.io/port: {{ .Values.service.port | quote }}
     spec:
       serviceAccountName: {{ include "needreload.fullname" . }}
+      automountServiceAccountToken: {{ .Values.k8sApi.enabled }}
       hostPID: {{ .Values.daemonSet.hostPID }}
       hostNetwork: {{ .Values.daemonSet.hostNetwork }}
       containers:
@@ -33,6 +34,13 @@ spec:
             - {{ .Values.daemonSet.intervalSecs | quote }}
             - --proc-root
             - /host/proc
+            {{- if .Values.k8sApi.enabled }}
+            - --k8s-api
+            {{- range .Values.k8sApi.namespaces }}
+            - --k8s-namespace
+            - {{ . | quote }}
+            {{- end }}
+            {{- end }}
             {{- range .Values.daemonSet.extraArgs }}
             - {{ . | quote }}
             {{- end }}

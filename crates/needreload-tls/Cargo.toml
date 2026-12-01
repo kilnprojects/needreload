@@ -22,7 +22,6 @@ hex = { workspace = true }
 memchr = { workspace = true }
 needreload-domain = { workspace = true }
 pbkdf2 = { workspace = true }
-rustix = { workspace = true }
 rustls = { workspace = true }
 rustls-pki-types = { workspace = true }
 serde = { workspace = true }
@@ -34,6 +33,9 @@ tokio = { workspace = true }
 tokio-rustls = { workspace = true }
 x509-parser = { workspace = true }
 zeroize = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true }
 
 [dev-dependencies]
 rcgen = { workspace = true }

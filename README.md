@@ -42,9 +42,10 @@ With CA/Browser Forum **SC-081v3** cutting max TLS certificate lifetimes (`398d 
 ## Supported Formats & Coverage
 
 - **Certificates & Bundles**: PEM, DER, HAProxy/Stunnel combined `CERTIFICATE + PRIVATE KEY` `.pem`, full chains (`leaf` + `earliest_intermediate` across `2..=16` certs), OCSP stapling, `.crl` (disk & live HTTP `--check-cdp`), TLS `ticket.key`, OpenSSH `*-cert.pub`.
-- **Keystores, ACME & Kubernetes Artifacts**: Java `JKS` (`0xFEEDFEED`) / `JCEKS` (`0xCECECECE`), RFC 7292 `PKCS#12` (`.p12`/`.pfx` plaintext + PBES2/PBES1 with `--keystore-pass` / `--keystore-pass-file`), Traefik `acme.json`, `kubeconfig` (`/etc/kubernetes/*.conf`, `~/.kube/config`, `$KUBECONFIG`, `--kubeconfig`), and Kubernetes `Secret`/`Webhook` `caBundle` YAML manifests.
+- **Keystores, ACME & Kubernetes Artifacts**: Java `JKS` (`0xFEEDFEED`) / `JCEKS` (`0xCECECECE`), RFC 7292 `PKCS#12` (`.p12`/`.pfx` plaintext + PBES2/PBES1 with `--keystore-pass` / `--keystore-pass-file`), Traefik `acme.json`, `kubeconfig` (`/etc/kubernetes/*.conf`, `~/.kube/config`, `$KUBECONFIG`, `--kubeconfig`), Kubernetes `Secret`/`Webhook` `caBundle` YAML manifests, AND live Kubernetes REST API cluster auditing (`--k8s-api`, `--k8s-kubeconfig`, `--k8s-namespace` over pure-`rustls` HTTPS auditing paginated `Secrets` + `tls.key` SPKI matching + embedded `.p12`/`.jks` keystores, `ConfigMaps` + CRLs, `Mutating`/`ValidatingWebhookConfiguration`, `APIService`, and `CRD` `caBundle`s).
+- **Multi-OS Portability**: Linux (`/proc`, `mountinfo`, `net/tcp{,6}`, `systemd`, `cron`), macOS (`/usr/sbin/lsof` open credential/FD + listening socket discovery), and Windows (`netstat`/`tasklist` listener discovery + disk/keystore/K8s API audits) — all strictly `#![forbid(unsafe_code)]`.
 - **Wire Protocols & mTLS**: `HTTPS`/`gRPC (h2)`, PostgreSQL `SSLRequest`, MySQL `CLIENT_SSL`, SMTP/IMAP/LDAP `STARTTLS`, Redis/Valkey, `etcd`, Kafka, MQTT, AMQPS, direct `HOST:PORT` DNS resolution + multi-SNI virtual-host expansion (`--max-sni-probes`), and mutual TLS probes (`--client-cert` + `--client-key`).
-- **Prometheus / Grafana / SARIF Observability**: Per-certificate (`needreload_cert_not_after_timestamp_seconds`, `needreload_cert_expires_in_seconds`, `needreload_cert_expired`) and per-CRL (`needreload_crl_next_update_timestamp_seconds`, `needreload_crl_stale`) gauges alongside drift rules, SARIF v2.1.0, and turnkey `deploy/` Helm chart, Grafana dashboard, `PrometheusRule`, `Containerfile`, and `systemd` unit.
+- **Prometheus / Grafana / SARIF Observability**: Per-certificate (`needreload_cert_not_after_timestamp_seconds`, `needreload_cert_expires_in_seconds`, `needreload_cert_expired`) and per-CRL (`needreload_crl_next_update_timestamp_seconds`, `needreload_crl_stale`) gauges alongside drift rules, SARIF v2.1.0, and turnkey `deploy/` Helm chart (with opt-in read-only RBAC via `k8sApi.enabled=true`), Grafana dashboard, `PrometheusRule`, `Containerfile`, and `systemd` unit.
 
 ## Quickstart
 
@@ -53,6 +54,10 @@ With CA/Browser Forum **SC-081v3** cutting max TLS certificate lifetimes (`398d 
 needreload scan
 needreload scan --format sarif > needreload.sarif
 needreload scan --keystore-pass-file /run/secrets/p12-pass --cert /etc/kafka/server.p12 --kubeconfig /etc/kubernetes/admin.conf
+
+# Live Kubernetes cluster audit (In-Cluster ServiceAccount or --k8s-kubeconfig)
+needreload scan --k8s-api --k8s-kubeconfig ~/.kube/config
+needreload scan --k8s-api --k8s-namespace prod --k8s-namespace ingress-nginx --format openmetrics
 
 # Compare live TLS/PostgreSQL/Redis/SMTP/mTLS endpoint (DNS or IP) + opt-in HTTP CRL CDP check
 needreload verify-wire api.internal:443 --check-cdp
@@ -77,7 +82,7 @@ needreload doctor
 Strict Ports & Adapters layout designed for zero-overhead CLI today and headless UI/agent consumption tomorrow:
 
 - `crates/needreload-domain` — `#![no_std]` pure domain model, Type-State blinded `SecretNeedle`, `SC-081v3` `ExpiryPolicy`, `#[repr(C, align(128))]` cache-isolated metrics, Kani formal proofs.
-- `crates/needreload-linux` — Zero-`unsafe` hardened `/proc`, `mountinfo`, `net/tcp{,6}`, `systemd`, and `cron` parsers using `rustix` (`O_NOFOLLOW` + read caps, anti-CVE-2024-48990).
+- `crates/needreload-linux` — Zero-`unsafe` hardened Linux `/proc`, `mountinfo`, `net/tcp{,6}`, `systemd`, and `cron` parsers (`rustix` `O_NOFOLLOW` anti-CVE-2024-48990) plus native macOS (`lsof`) and Windows (`netstat`/`tasklist`) runtime adapters.
 - `crates/needreload-tls` — `(dev, ino, mtime_ns, size)` cached PEM/DER/SPKI inspector + async multi-protocol wire prober.
 - `crates/needreload-app` — Bounded concurrent `JoinSet` engine, SARIF/OpenMetrics exporters, HTTP daemon.
 - `crates/needreload-cli` — `clap` CLI binary backed by `MiMalloc` and locked buffered I/O.

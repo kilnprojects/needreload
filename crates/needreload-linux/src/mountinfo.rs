@@ -5,12 +5,12 @@
 //! whose mounted inode diverged from the current host file or rotated `..data` Secret symlink,
 //! where `SIGHUP` is provably insufficient and full container recreation/restart is required.
 
-use std::{fs, os::unix::fs::MetadataExt as _, path::Path};
+use std::{fs, path::Path};
 
 use memchr::memchr;
 use needreload_domain::MountDriftEvidence;
 
-use crate::proc_fd::is_credential_or_tls_path;
+use crate::{os_runtime::extract_file_meta, proc_fd::is_credential_or_tls_path};
 
 /// Parsed single-file or secret/TLS mount entry from `/proc/<pid>/mountinfo`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -116,7 +116,8 @@ pub fn check_mount_drift(
     if !container_meta.is_file() {
         return None;
     }
-    let mounted_inode = container_meta.ino();
+    let container_fields = extract_file_meta(&container_meta);
+    let mounted_inode = container_fields.ino;
 
     // Case 1: Kubernetes subPath mount pointing into `.../..2026_11_.../file` while sibling
     // `..data` symlink already moved to a newer timestamp directory!
@@ -132,7 +133,7 @@ pub fn check_mount_drift(
     let Ok(host_meta) = fs::metadata(&host_path) else {
         // Host source vanished or unlinked (`nlink == 0` / deleted host file while container mount
         // remains!).
-        if is_k8s_subpath || entry.fs_type == "tmpfs" || container_meta.nlink() == 0 {
+        if is_k8s_subpath || entry.fs_type == "tmpfs" || container_fields.nlink == 0 {
             return Some(MountDriftEvidence {
                 container_target_path: entry.mount_point.clone(),
                 mount_source_root: entry.source_root.clone(),
@@ -144,7 +145,7 @@ pub fn check_mount_drift(
         return None;
     };
 
-    let host_ino = host_meta.ino();
+    let host_ino = extract_file_meta(&host_meta).ino;
     if host_ino != mounted_inode {
         return Some(MountDriftEvidence {
             container_target_path: entry.mount_point.clone(),
@@ -171,7 +172,7 @@ fn detect_k8s_subpath_drift(
     let current_via_data = volume_root.join("..data").join(file_name);
 
     let current_meta = fs::metadata(&current_via_data).ok()?;
-    let current_ino = current_meta.ino();
+    let current_ino = extract_file_meta(&current_meta).ino;
     if current_ino != mounted_inode {
         return Some(MountDriftEvidence {
             container_target_path: entry.mount_point.clone(),

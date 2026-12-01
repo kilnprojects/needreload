@@ -2,18 +2,16 @@
 //!
 //! Extracts embedded base64 or file-referenced X.509 certificates without heavy client SDKs.
 
-use std::{fs, os::unix::fs::MetadataExt as _, path::Path};
+use std::{fs, path::Path};
 
 use needreload_domain::CertIdentity;
 use rustls_pki_types::{CertificateDer, pem::PemObject as _};
 
 use crate::{
     artifacts::decode_base64_lines,
-    cert_disk::{
-        ChainMemberExpiry, chain_intermediates_earliest_expiry, parse_cert_chain_bytes,
-        read_bounded_tls_file,
-    },
+    cert_disk::{ChainMemberExpiry, chain_intermediates_earliest_expiry, parse_cert_chain_bytes},
     error::{TlsInspectError, TlsInspectResult},
+    fs_meta::{extract_tls_meta, read_bounded_tls_file},
 };
 
 const MAX_KUBE_FILE_BYTES: usize = 2 * 1024 * 1024;
@@ -110,16 +108,17 @@ pub fn inspect_kube_artifact(path: &Path) -> TlsInspectResult<KubeArtifactSummar
         detail: err.to_string().into_boxed_str(),
     })?;
     let raw = read_bounded_tls_file(path, MAX_KUBE_FILE_BYTES)?;
+    let mtime_secs = extract_tls_meta(&meta).mtime_secs;
     let Ok(text) = core::str::from_utf8(&raw) else {
         return Ok(KubeArtifactSummary {
-            mtime_secs: meta.mtime(),
+            mtime_secs,
             entries: Vec::new(),
             issues: Vec::new(),
         });
     };
 
     let mut summary = parse_kube_yaml_text(path, text);
-    summary.mtime_secs = meta.mtime();
+    summary.mtime_secs = mtime_secs;
     Ok(summary)
 }
 

@@ -921,3 +921,237 @@ fn minimal_crl_with_revoked_serial(serial_byte: u8) -> Vec<u8> {
     crl_inner.extend_from_slice(&[0x03, 0x02, 0x00, 0x01]);
     der_tlv(0x30, &crl_inner)
 }
+
+fn qa_b64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3).saturating_mul(4));
+    for chunk in input.chunks(3) {
+        let b0 = *chunk.first().unwrap_or(&0);
+        let b1 = *chunk.get(1).unwrap_or(&0);
+        let b2 = *chunk.get(2).unwrap_or(&0);
+        let triple = (usize::from(b0) << 16) | (usize::from(b1) << 8) | usize::from(b2);
+        let idx0 = (triple >> 18) & 0x3f;
+        let idx1 = (triple >> 12) & 0x3f;
+        let idx2 = (triple >> 6) & 0x3f;
+        let idx3 = triple & 0x3f;
+        let ch = |i: usize| char::from(TABLE.get(i).copied().unwrap_or(b'A'));
+        out.push(ch(idx0));
+        out.push(ch(idx1));
+        out.push(if chunk.len() > 1 { ch(idx2) } else { '=' });
+        out.push(if chunk.len() > 2 { ch(idx3) } else { '=' });
+    }
+    out
+}
+
+fn minimal_expired_crl_der() -> Vec<u8> {
+    let oid_rsa_sha256 = [
+        0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b, 0x05, 0x00,
+    ];
+    let sig_alg = der_tlv(0x30, &oid_rsa_sha256);
+    let atv = der_tlv(
+        0x30,
+        &[0x06, 0x03, 0x55, 0x04, 0x03, 0x0c, 0x02, b'c', b'a'],
+    );
+    let issuer = der_tlv(0x30, &der_tlv(0x31, &atv));
+    let this_t = der_tlv(0x18, b"20190101000000Z");
+    let next_t = der_tlv(0x18, b"20200101000000Z");
+    let mut tbs_inner = Vec::new();
+    tbs_inner.extend_from_slice(&sig_alg);
+    tbs_inner.extend_from_slice(&issuer);
+    tbs_inner.extend_from_slice(&this_t);
+    tbs_inner.extend_from_slice(&next_t);
+    let tbs = der_tlv(0x30, &tbs_inner);
+    let mut crl_inner = Vec::new();
+    crl_inner.extend_from_slice(&tbs);
+    crl_inner.extend_from_slice(&sig_alg);
+    crl_inner.extend_from_slice(&[0x03, 0x02, 0x00, 0x01]);
+    der_tlv(0x30, &crl_inner)
+}
+
+fn k8s_mock_json_for_path(
+    req_line: &str,
+    cert1_b64: &str,
+    key_mismatch_b64: &str,
+    expiring_cert_b64: &str,
+    expired_crl_b64: &str,
+) -> String {
+    let path = req_line.split_whitespace().nth(1).unwrap_or("/");
+    if path.starts_with("/api/v1/secrets") && !path.contains("continue=page2") {
+        return format!(
+            r#"{{"kind":"SecretList","metadata":{{"continue":"page2"}},"items":[{{"metadata":{{"name":"ingress-tls","namespace":"prod"}},"type":"kubernetes.io/tls","data":{{"tls.crt":"{cert1_b64}","tls.key":"{key_mismatch_b64}"}}}}]}}"#
+        );
+    }
+    if path.starts_with("/api/v1/secrets") && path.contains("continue=page2") {
+        return format!(
+            r#"{{"kind":"SecretList","metadata":{{}},"items":[{{"metadata":{{"name":"expiring-tls","namespace":"prod"}},"type":"kubernetes.io/tls","data":{{"tls.crt":"{expiring_cert_b64}"}}}}]}}"#
+        );
+    }
+    if path.starts_with("/api/v1/configmaps") {
+        return format!(
+            r#"{{"kind":"ConfigMapList","metadata":{{}},"items":[{{"metadata":{{"name":"ca-crl-map","namespace":"prod"}},"binaryData":{{"revoked.crl":"{expired_crl_b64}"}}}}]}}"#
+        );
+    }
+    if path.contains("validatingwebhookconfigurations") {
+        return format!(
+            r#"{{"kind":"ValidatingWebhookConfigurationList","metadata":{{}},"items":[{{"metadata":{{"name":"vault-webhook"}},"webhooks":[{{"name":"vault.hook","clientConfig":{{"caBundle":"{expiring_cert_b64}"}}}}]}}]}}"#
+        );
+    }
+    String::from(r#"{"metadata":{},"items":[]}"#)
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end TLS Kubernetes REST mock + pagination + Prometheus telemetry assertion"
+)]
+async fn e2e_live_k8s_api_audits_paginated_secrets_spki_mismatch_crl_and_webhooks() -> TestResult {
+    use tokio::{
+        io::{AsyncReadExt as _, AsyncWriteExt as _},
+        net::TcpListener,
+    };
+
+    let tmp = TempDir::new()?;
+    let srv_key = KeyPair::generate()?;
+    let mut srv_params = CertificateParams::new(vec![String::from("127.0.0.1")])?;
+    srv_params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "127.0.0.1");
+    let srv_cert = srv_params.self_signed(&srv_key)?;
+
+    let ca = make_ca("k8s-test-ca")?;
+    let k1 = KeyPair::generate()?;
+    let mut p1 = CertificateParams::new(vec![String::from("api.k8s.local")])?;
+    p1.not_before = (SystemTime::now() - Duration::from_hours(24)).into();
+    p1.not_after = (SystemTime::now() + Duration::from_hours(120 * 24)).into();
+    let cert1 = p1.signed_by(&k1, &ca)?;
+    let mismatched_key = KeyPair::generate()?;
+
+    let k2 = KeyPair::generate()?;
+    let mut p2 = CertificateParams::new(vec![String::from("expiring.k8s.local")])?;
+    p2.not_before = (SystemTime::now() - Duration::from_hours(60 * 24)).into();
+    p2.not_after = (SystemTime::now() + Duration::from_hours(2 * 24)).into();
+    let exp_cert = p2.signed_by(&k2, &ca)?;
+
+    let cert1_b64 = qa_b64_encode(format!("{}{}", cert1.pem(), ca.pem()).as_bytes());
+    let mismatch_key_b64 = qa_b64_encode(mismatched_key.serialize_pem().as_bytes());
+    let exp_cert_b64 = qa_b64_encode(format!("{}{}", exp_cert.pem(), ca.pem()).as_bytes());
+    let exp_crl_b64 = qa_b64_encode(&minimal_expired_crl_der());
+
+    let provider = rustls::crypto::ring::default_provider();
+    let srv_priv = rustls::pki_types::PrivateKeyDer::try_from(srv_key.serialize_der())
+        .map_err(ToString::to_string)?;
+    let tls_cfg = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(provider))
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_single_cert(vec![srv_cert.der().clone()], srv_priv)?;
+    let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(tls_cfg));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+
+    let srv_task = tokio::spawn(async move {
+        for _ in 0..16 {
+            let Ok((tcp, _)) = listener.accept().await else {
+                break;
+            };
+            let Ok(mut tls) = acceptor.accept(tcp).await else {
+                continue;
+            };
+            let mut buf = [0_u8; 4096];
+            let Ok(n) = tls.read(&mut buf).await else {
+                continue;
+            };
+            let req = String::from_utf8_lossy(buf.get(..n).unwrap_or(&[]));
+            let req_line = req.lines().next().unwrap_or("");
+            let body = if req.contains("Authorization: Bearer mock-k8s-token") {
+                k8s_mock_json_for_path(
+                    req_line,
+                    &cert1_b64,
+                    &mismatch_key_b64,
+                    &exp_cert_b64,
+                    &exp_crl_b64,
+                )
+            } else {
+                String::from(r#"{"kind":"Status","code":401}"#)
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            drop(tls.write_all(resp.as_bytes()).await);
+            drop(tls.shutdown().await);
+        }
+    });
+
+    let kc_path = tmp.path().join("kubeconfig");
+    let srv_ca_b64 = qa_b64_encode(srv_cert.pem().as_bytes());
+    fs::write(
+        &kc_path,
+        format!(
+            "apiVersion: v1\nkind: Config\nclusters:\n- cluster:\n    certificate-authority-data: {srv_ca_b64}\n    server: https://{addr}\nusers:\n- user:\n    token: mock-k8s-token\n"
+        ),
+    )?;
+
+    let cfg = ScanConfig {
+        proc_root: tmp.path().join("missing-proc"),
+        host_fs_prefix: tmp.path().to_path_buf(),
+        systemd_dirs: Vec::new(),
+        cron_roots: Vec::new(),
+        ssh_dirs: Vec::new(),
+        probe_local_listeners: false,
+        include_dormant_jobs: false,
+        check_truststore_anchors: false,
+        audit_kubeconfigs: false,
+        k8s_api: true,
+        k8s_kubeconfig: Some(kc_path),
+        probe_timeout: Duration::from_millis(1500),
+        ..ScanConfig::default()
+    };
+
+    let report = run_scan(&cfg, "k8s-cluster").await?;
+    srv_task.abort();
+
+    let diag: Vec<String> = report
+        .findings
+        .iter()
+        .map(|f| format!("{}: {}", f.rule_id, f.summary))
+        .collect();
+    ensure(
+        report
+            .findings
+            .iter()
+            .any(|f| f.rule_id.as_ref() == "NR005"),
+        &format!("expected NR005 for Secret tls.crt vs tls.key SPKI mismatch; got: {diag:?}"),
+    )?;
+    ensure(
+        report
+            .findings
+            .iter()
+            .any(|f| f.rule_id.as_ref() == "NR015"),
+        "expected NR015 for paginated page2 expiring Secret/Webhook cert",
+    )?;
+    ensure(
+        report
+            .findings
+            .iter()
+            .any(|f| f.rule_id.as_ref() == "NR018"),
+        "expected NR018 for ConfigMap expired CRL",
+    )?;
+    ensure(
+        report
+            .observed_certs
+            .iter()
+            .any(|c| c.source_kind == "k8s_secret")
+            && report
+                .observed_certs
+                .iter()
+                .any(|c| c.source_kind == "k8s_webhook"),
+        "expected observed_certs from k8s_secret and k8s_webhook",
+    )?;
+    let prom = needreload_app::render_openmetrics(&report)?;
+    ensure(
+        prom.contains("k8s_webhook") && prom.contains("needreload_crl_stale"),
+        "OpenMetrics output missing Kubernetes Webhook/CRL series",
+    )?;
+    Ok(())
+}

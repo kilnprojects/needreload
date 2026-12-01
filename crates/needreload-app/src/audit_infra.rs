@@ -9,7 +9,6 @@ use std::{
     collections::{BTreeSet, HashMap, HashSet},
     fs,
     net::SocketAddr,
-    os::unix::fs::MetadataExt as _,
     path::{Path, PathBuf},
 };
 
@@ -17,7 +16,7 @@ use needreload_domain::{
     CertIdentity, Finding, FindingKind, ProcessContext, RemediationAction, Severity,
     same_socket_lineage,
 };
-use needreload_linux::ticks_to_unix_secs;
+use needreload_linux::{extract_file_meta, ticks_to_unix_secs};
 use needreload_tls::{
     AcmeCertEntry, ChainMemberExpiry, KeystoreCertEntry, inspect_jwt_token_file,
     inspect_keystore_file, inspect_traefik_acme_json,
@@ -413,7 +412,7 @@ pub(crate) fn audit_truststore_desync(
             continue;
         };
         let proc_start_unix = ticks_to_unix_secs(btime, item.start_ticks);
-        let file_mtime = meta.mtime();
+        let file_mtime = extract_file_meta(&meta).mtime_secs;
         if file_mtime > proc_start_unix.saturating_add(BOOT_MTIME_GRACE_SECS) {
             let path_str = item.path.display().to_string();
             findings.push(Finding {
@@ -446,7 +445,7 @@ pub(crate) fn check_anchor_dir_vs_bundle(
     let Ok(bundle_meta) = fs::metadata(bundle_path) else {
         return;
     };
-    let bundle_mtime = bundle_meta.mtime();
+    let bundle_mtime = extract_file_meta(&bundle_meta).mtime_secs;
     let Ok(entries) = fs::read_dir(anchor_dir) else {
         return;
     };
@@ -463,7 +462,10 @@ pub(crate) fn check_anchor_dir_vs_bundle(
                 || e.eq_ignore_ascii_case("pem")
                 || e.eq_ignore_ascii_case("cer")
         });
-        if ext_ok && meta.mtime() > bundle_mtime.saturating_add(TRUSTSTORE_ANCHOR_GRACE_SECS) {
+        if ext_ok
+            && extract_file_meta(&meta).mtime_secs
+                > bundle_mtime.saturating_add(TRUSTSTORE_ANCHOR_GRACE_SECS)
+        {
             let bundle_str = bundle_path.display().to_string();
             let anchor_str = p.display().to_string();
             findings.push(Finding {

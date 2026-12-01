@@ -25,11 +25,9 @@ use tokio_rustls::TlsConnector;
 use x509_parser::prelude::{ASN1Time, FromDer as _};
 
 use crate::{
-    cert_disk::{
-        ChainMemberExpiry, chain_intermediates_earliest_expiry, identity_from_der_chain,
-        read_bounded_tls_file,
-    },
+    cert_disk::{ChainMemberExpiry, chain_intermediates_earliest_expiry, identity_from_der_chain},
     error::{TlsInspectError, TlsInspectResult},
+    fs_meta::read_bounded_tls_file,
 };
 
 const MAX_CLIENT_AUTH_BYTES: usize = 256 * 1024;

@@ -46,3 +46,8 @@ prometheusRules:
 grafana:
   createDashboardConfigMap: false
   dashboardFolder: "Security"
+
+k8sApi:
+  enabled: false
+  rbacCreate: true
+  namespaces: []

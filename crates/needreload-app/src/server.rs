@@ -4,10 +4,11 @@
 use std::{sync::Arc, time::Duration};
 
 use needreload_domain::ScanReport;
+#[cfg(unix)]
+use tokio::signal::unix::{SignalKind, signal};
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
     net::{TcpListener, TcpStream},
-    signal::unix::{SignalKind, signal},
     sync::watch,
     time::{interval, timeout},
 };
@@ -63,15 +64,22 @@ async fn background_scan_loop(
 ) {
     let mut ticker = interval(period);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    #[cfg(unix)]
     let mut sighup_stream = signal(SignalKind::hangup()).ok();
 
     loop {
+        #[cfg(unix)]
         tokio::select! {
             () = token.cancelled() => break,
             _ = ticker.tick() => {}
             () = wait_sighup(&mut sighup_stream) => {
                 info!("received SIGHUP; forcing immediate needreload audit scan");
             }
+        }
+        #[cfg(not(unix))]
+        tokio::select! {
+            () = token.cancelled() => break,
+            _ = ticker.tick() => {}
         }
 
         match run_scan(&cfg, &host).await {
@@ -87,6 +95,7 @@ async fn background_scan_loop(
     }
 }
 
+#[cfg(unix)]
 async fn wait_sighup(stream: &mut Option<tokio::signal::unix::Signal>) {
     match stream {
         Some(sig) => {

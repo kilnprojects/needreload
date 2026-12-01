@@ -5,14 +5,13 @@ use std::{
     borrow::Cow,
     collections::{BTreeSet, HashMap, HashSet},
     fs,
-    os::unix::fs::MetadataExt as _,
     path::{Path, PathBuf},
 };
 
 use needreload_domain::{
     CertExpiryStatus, Finding, FindingKind, ProcessContext, RemediationAction, Severity,
 };
-use needreload_linux::ticks_to_unix_secs;
+use needreload_linux::{extract_file_meta, ticks_to_unix_secs};
 use needreload_tls::{inspect_crl_file, inspect_session_ticket_key_file, inspect_ssh_cert_file};
 
 use crate::{config::ScanConfig, telemetry::TelemetryCollector};
@@ -364,7 +363,7 @@ fn eval_candidate(
             .unwrap_or(0),
     );
     let proc_started = ticks_to_unix_secs(cand.boot_unix, latest_tick);
-    let mtime = meta.mtime();
+    let mtime = extract_file_meta(&meta).mtime_secs;
     if mtime <= proc_started.saturating_add(BOOT_MTIME_GRACE_SECS) {
         return;
     }
@@ -425,6 +424,7 @@ pub(crate) fn is_ssh_cert_path(p: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt as _;
 
     use super::*;
@@ -468,20 +468,25 @@ mod tests {
         let tmp = TestDir::new("artifacts")?;
         let stek = tmp.0.join("ticket.key");
         fs::write(&stek, [0x11_u8; 80])?;
+        #[cfg(unix)]
         fs::set_permissions(&stek, fs::Permissions::from_mode(0o644))?;
 
         let mut ticket_set = BTreeSet::new();
         ticket_set.insert(stek.clone());
-        let future_now = fs::metadata(&stek)?.mtime().saturating_add(10 * 86_400);
+        let future_now = extract_file_meta(&fs::metadata(&stek)?)
+            .mtime_secs
+            .saturating_add(10 * 86_400);
         let mut findings = Vec::new();
         audit_ticket_key_files(&ticket_set, 7 * 86_400, future_now, &mut findings);
-        if findings.len() != 2 || findings.iter().any(|f| f.rule_id.as_ref() != "NR017") {
+        if cfg!(unix)
+            && (findings.len() != 2 || findings.iter().any(|f| f.rule_id.as_ref() != "NR017"))
+        {
             return Err("expected 2 NR017 ticket key findings".into());
         }
 
         let live_cert = tmp.0.join("api.pem");
         fs::write(&live_cert, b"CERT")?;
-        let file_mtime = fs::metadata(&live_cert)?.mtime();
+        let file_mtime = extract_file_meta(&fs::metadata(&live_cert)?).mtime_secs;
         let older_boot_unix = file_mtime.saturating_sub(600);
 
         let art = ProcBootArtifact {

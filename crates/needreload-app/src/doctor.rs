@@ -67,14 +67,24 @@ pub fn run_doctor(proc_root: &Path) -> DoctorReport {
     let self_nofile_limit = read_nofile_limit(&proc_root.join("self/limits"));
     let mut recommendations = Vec::new();
 
-    if euid != 0 && (!capabilities.cap_dac_read_search || !capabilities.cap_sys_ptrace) {
+    if cfg!(target_os = "linux") || proc_root.exists() {
+        if euid != 0 && (!capabilities.cap_dac_read_search || !capabilities.cap_sys_ptrace) {
+            recommendations.push(String::from(
+                "Running unprivileged without CAP_DAC_READ_SEARCH + CAP_SYS_PTRACE: cross-user /proc/<pid>/fd and /proc/<pid>/environ cannot be inspected. Grant capabilities or run under systemd/DaemonSet root: sudo setcap cap_dac_read_search,cap_sys_ptrace+ep $(which needreload)",
+            ));
+        }
+        if scope == NamespaceScope::ContainerIsolatedPid {
+            recommendations.push(String::from(
+                "Running inside isolated PID namespace: start container with --pid=host --net=host and -v /proc:/host/proc:ro (and set --proc-root /host/proc) to audit host workloads.",
+            ));
+        }
+    } else if cfg!(target_os = "macos") {
         recommendations.push(String::from(
-            "Running unprivileged without CAP_DAC_READ_SEARCH + CAP_SYS_PTRACE: cross-user /proc/<pid>/fd and /proc/<pid>/environ cannot be inspected. Grant capabilities or run under systemd/DaemonSet root: sudo setcap cap_dac_read_search,cap_sys_ptrace+ep $(which needreload)",
+            "macOS runtime mode: using /usr/sbin/lsof for open cert/key FD & listening TLS socket discovery (run with sudo for cross-user daemons).",
         ));
-    }
-    if scope == NamespaceScope::ContainerIsolatedPid {
+    } else if cfg!(target_os = "windows") {
         recommendations.push(String::from(
-            "Running inside isolated PID namespace: start container with --pid=host --net=host and -v /proc:/host/proc:ro (and set --proc-root /host/proc) to audit host workloads.",
+            "Windows runtime mode: using native netstat/tasklist TCP listener discovery plus disk/keystore/K8s API audits.",
         ));
     }
 

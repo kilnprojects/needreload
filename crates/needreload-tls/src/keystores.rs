@@ -1,7 +1,7 @@
 //! Bounded parsers for Java keystores (`JKS`/`JCEKS`), `PKCS#12` (`*.p12`/`*.pfx`), Traefik
 //! `acme.json` stores, and mounted `JWT` / Kubernetes projected `ServiceAccount` tokens.
 
-use std::{collections::HashMap, fs, os::unix::fs::MetadataExt as _, path::Path};
+use std::{collections::HashMap, fs, path::Path};
 
 use needreload_domain::CertIdentity;
 use rustls_pki_types::{CertificateDer, pem::PemObject as _};
@@ -9,13 +9,13 @@ use serde::Deserialize;
 use zeroize::Zeroizing;
 
 use crate::{
-    artifacts::decode_base64_lines,
-    artifacts::decode_base64url,
+    artifacts::{decode_base64_lines, decode_base64url},
     cert_disk::{
         ChainMemberExpiry, chain_intermediates_earliest_expiry, identity_from_der_chain,
-        parse_cert_chain_bytes, read_bounded_tls_file,
+        parse_cert_chain_bytes,
     },
     error::{TlsInspectError, TlsInspectResult},
+    fs_meta::{extract_tls_meta, read_bounded_tls_file},
     pkcs12::extract_pkcs12_certs,
 };
 
@@ -125,9 +125,22 @@ pub fn inspect_keystore_file(
         detail: err.to_string().into_boxed_str(),
     })?;
     let raw = read_bounded_tls_file(path, MAX_KEYSTORE_BYTES)?;
-    let mode = meta.mode() & 0o7777;
-    let mtime_secs = meta.mtime();
+    let mf = extract_tls_meta(&meta);
+    let source = path.display().to_string();
+    inspect_keystore_bytes(&raw, extra_passwords, mf.mode, mf.mtime_secs, &source)
+}
 
+/// Inspects raw `JKS`/`JCEKS` or `PKCS#12` keystore bytes safely without touching disk.
+///
+/// # Errors
+/// Returns [`TlsInspectError::InvalidCertificate`] if format or decryption fails cleanly.
+pub fn inspect_keystore_bytes(
+    raw: &[u8],
+    extra_passwords: &[Zeroizing<String>],
+    mode: u32,
+    mtime_secs: i64,
+    origin: &str,
+) -> TlsInspectResult<KeystoreInspectionSummary> {
     if let Some(magic) = raw
         .get(..4)
         .and_then(|s| <[u8; 4]>::try_from(s).ok())
@@ -135,7 +148,7 @@ pub fn inspect_keystore_file(
         && (magic == JKS_MAGIC || magic == JCEKS_MAGIC)
     {
         return parse_jks_bytes(
-            &raw,
+            raw,
             if magic == JCEKS_MAGIC {
                 KeystoreFormatKind::Jceks
             } else {
@@ -143,7 +156,7 @@ pub fn inspect_keystore_file(
             },
             mode,
             mtime_secs,
-            &path.display().to_string(),
+            origin,
         );
     }
 
@@ -151,27 +164,24 @@ pub fn inspect_keystore_file(
     candidate_passes.push(Zeroizing::new(String::new()));
     candidate_passes.push(Zeroizing::new(String::from("changeit")));
 
-    let extracted = extract_pkcs12_certs(&raw, &candidate_passes).ok_or_else(|| {
+    let extracted = extract_pkcs12_certs(raw, &candidate_passes).ok_or_else(|| {
         TlsInspectError::InvalidCertificate {
-            origin: path.display().to_string().into_boxed_str(),
+            origin: Box::from(origin),
             detail: Box::from("unrecognized JKS/JCEKS/PKCS12 keystore payload"),
         }
     })?;
 
     let mut entries = Vec::new();
-    if !extracted.cert_ders.is_empty() {
-        let source_name = path.display().to_string();
-        if let Ok((leaf, incomplete_chain)) =
-            identity_from_der_chain(&extracted.cert_ders, &source_name)
-        {
-            entries.push(KeystoreCertEntry {
-                alias: String::from("pkcs12"),
-                has_private_key: extracted.has_private_keys,
-                leaf,
-                earliest_intermediate: chain_intermediates_earliest_expiry(&extracted.cert_ders),
-                incomplete_chain,
-            });
-        }
+    if !extracted.cert_ders.is_empty()
+        && let Ok((leaf, incomplete_chain)) = identity_from_der_chain(&extracted.cert_ders, origin)
+    {
+        entries.push(KeystoreCertEntry {
+            alias: String::from("pkcs12"),
+            has_private_key: extracted.has_private_keys,
+            leaf,
+            earliest_intermediate: chain_intermediates_earliest_expiry(&extracted.cert_ders),
+            incomplete_chain,
+        });
     }
 
     Ok(KeystoreInspectionSummary {
@@ -342,9 +352,10 @@ pub fn inspect_traefik_acme_json(path: &Path) -> TlsInspectResult<AcmeStoreInspe
         }
     }
 
+    let mf = extract_tls_meta(&meta);
     Ok(AcmeStoreInspectionSummary {
-        mode: meta.mode() & 0o7777,
-        mtime_secs: meta.mtime(),
+        mode: mf.mode,
+        mtime_secs: mf.mtime_secs,
         entries,
     })
 }

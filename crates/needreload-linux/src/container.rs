@@ -19,8 +19,10 @@ pub struct HostProcessSnapshot {
     pub ctx: ProcessContext,
     /// Process start time in kernel clock ticks since boot (`/proc/<pid>/stat` field 22).
     pub start_time_ticks: u64,
-    /// TLS certificates, keys, CRLs, ticket keys, or SSH certs extracted from `/proc/<pid>/cmdline`.
+    /// TLS certificates, keys, keystores, ACME stores, or JWT files extracted from `/proc/<pid>/cmdline`.
     pub cli_artifact_paths: Vec<PathBuf>,
+    /// Explicit CA truststore paths configured via `/proc/<pid>/cmdline` (e.g. `-Djavax.net.ssl.trustStore=`).
+    pub cli_truststore_paths: Vec<PathBuf>,
 }
 
 /// Grouping table keyed by `(ppid, comm)` -> `(pid, start_time_ticks, shutting_down)` for
@@ -93,7 +95,7 @@ pub fn inspect_process_context(
     let _ = path_buf.pop();
 
     path_buf.push("cmdline");
-    let (cmdline_preview, cli_artifact_paths) = read_cmdline_info(&path_buf);
+    let cmd = read_cmdline_info(&path_buf);
     let _ = path_buf.pop();
 
     path_buf.push("cgroup");
@@ -112,14 +114,15 @@ pub fn inspect_process_context(
             uid: effective_user,
             gid: group_id,
             comm,
-            cmdline_preview,
+            cmdline_preview: cmd.preview,
             systemd_unit: cg.systemd_unit,
             container_id: cg.container_id,
             runtime_kind: cg.runtime_kind,
             nofile_usage,
         },
         start_time_ticks,
-        cli_artifact_paths,
+        cli_artifact_paths: cmd.artifacts,
+        cli_truststore_paths: cmd.truststores,
     })
 }
 
@@ -257,13 +260,19 @@ fn read_trimmed_line(path: &Path, cap: usize) -> Option<String> {
     Some(String::from(s.trim()))
 }
 
-fn read_cmdline_info(path: &Path) -> (String, Vec<PathBuf>) {
+#[derive(Default)]
+struct CmdlineInfo {
+    preview: String,
+    artifacts: Vec<PathBuf>,
+    truststores: Vec<PathBuf>,
+}
+
+fn read_cmdline_info(path: &Path) -> CmdlineInfo {
     let Ok(bytes) = crate::read_bounded_nofollow(path, 4096) else {
-        return (String::new(), Vec::new());
+        return CmdlineInfo::default();
     };
-    let scan_paths = memchr(b'/', &bytes).is_some() && memchr(b'.', &bytes).is_some();
-    let mut out = String::new();
-    let mut artifact_paths = Vec::new();
+    let scan_paths = memchr(b'/', &bytes).is_some();
+    let mut info = CmdlineInfo::default();
 
     for (idx, part) in bytes
         .split(|&b| b == 0)
@@ -271,18 +280,18 @@ fn read_cmdline_info(path: &Path) -> (String, Vec<PathBuf>) {
         .enumerate()
     {
         if scan_paths {
-            collect_cli_artifact_from_arg(part, &mut artifact_paths);
+            collect_cli_artifact_from_arg(part, &mut info.artifacts, &mut info.truststores);
         }
         if idx < 6 {
-            append_sanitized_cmdline_arg(idx, part, &mut out);
+            append_sanitized_cmdline_arg(idx, part, &mut info.preview);
         } else if idx == 6 {
-            out.push_str(" ...");
+            info.preview.push_str(" ...");
             if !scan_paths {
                 break;
             }
         }
     }
-    (out, artifact_paths)
+    info
 }
 
 fn append_sanitized_cmdline_arg(idx: usize, part: &[u8], out: &mut String) {
@@ -304,48 +313,88 @@ fn append_sanitized_cmdline_arg(idx: usize, part: &[u8], out: &mut String) {
     out.push_str(&lossy);
 }
 
-fn collect_cli_artifact_from_arg(part: &[u8], out: &mut Vec<PathBuf>) {
+fn collect_cli_artifact_from_arg(
+    part: &[u8],
+    artifacts: &mut Vec<PathBuf>,
+    truststores: &mut Vec<PathBuf>,
+) {
     let Ok(raw_token) = core::str::from_utf8(part) else {
         return;
     };
-    let candidate = raw_token
+    let (flag_part, candidate_raw) = raw_token
         .split_once('=')
-        .map_or(raw_token, |(_, rhs)| rhs)
-        .trim_matches('"')
-        .trim_matches('\'');
-    if !candidate.starts_with('/') || !is_cli_tls_or_secret_artifact(candidate) {
+        .map_or(("", raw_token), |(lhs, rhs)| (lhs, rhs));
+    let candidate = candidate_raw.trim_matches('"').trim_matches('\'');
+    if !candidate.starts_with('/')
+        || candidate.starts_with("/dev/")
+        || candidate.starts_with("/proc/")
+        || candidate.starts_with("/sys/")
+    {
         return;
     }
-    let pb = PathBuf::from(candidate);
-    if !out.contains(&pb) {
-        out.push(pb);
+    if is_cli_truststore_target(flag_part, candidate) {
+        let pb = PathBuf::from(candidate);
+        if !truststores.contains(&pb) {
+            truststores.push(pb);
+        }
+        return;
+    }
+    if is_cli_tls_or_secret_artifact(candidate) {
+        let pb = PathBuf::from(candidate);
+        if !artifacts.contains(&pb) {
+            artifacts.push(pb);
+        }
     }
 }
 
 #[inline]
-fn is_cli_tls_or_secret_artifact(path: &str) -> bool {
-    if path.starts_with("/dev/") || path.starts_with("/proc/") || path.starts_with("/sys/") {
-        return false;
+fn is_cli_truststore_target(flag: &str, path: &str) -> bool {
+    if crate::proc_fd::is_system_ca_bundle_path(path) {
+        return true;
     }
-    let ext_match = Path::new(path).extension().is_some_and(|ext| {
-        ext.eq_ignore_ascii_case("pem")
-            || ext.eq_ignore_ascii_case("crt")
-            || ext.eq_ignore_ascii_case("cer")
-            || ext.eq_ignore_ascii_case("key")
-            || ext.eq_ignore_ascii_case("crl")
-            || ext.eq_ignore_ascii_case("ticket")
-            || ext.eq_ignore_ascii_case("p12")
-            || ext.eq_ignore_ascii_case("pfx")
-    });
+    flag.eq_ignore_ascii_case("-Djavax.net.ssl.trustStore")
+        || flag.eq_ignore_ascii_case("--cacert")
+        || flag.eq_ignore_ascii_case("--cafile")
+        || flag.eq_ignore_ascii_case("--ssl-ca")
+}
+
+#[inline]
+fn is_cli_tls_or_secret_artifact(path: &str) -> bool {
+    const EXTS: &[&str] = &[
+        "pem",
+        "crt",
+        "cer",
+        "der",
+        "key",
+        "crl",
+        "ticket",
+        "p12",
+        "pfx",
+        "jks",
+        "jceks",
+        "keystore",
+        "truststore",
+        "jwt",
+    ];
+    let ext_match = Path::new(path)
+        .extension()
+        .is_some_and(|ext| EXTS.iter().any(|cand| ext.eq_ignore_ascii_case(cand)));
     if ext_match {
         return true;
     }
     let bytes = path.as_bytes();
-    bytes
+    ends_with_ci(bytes, b"-cert.pub")
+        || ends_with_ci(bytes, b"/acme.json")
+        || ends_with_ci(bytes, b"/serviceaccount/token")
+}
+
+#[inline]
+fn ends_with_ci(haystack: &[u8], suffix: &[u8]) -> bool {
+    haystack
         .len()
-        .checked_sub(9)
-        .and_then(|start| bytes.get(start..))
-        .is_some_and(|tail| tail.eq_ignore_ascii_case(b"-cert.pub"))
+        .checked_sub(suffix.len())
+        .and_then(|start| haystack.get(start..))
+        .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix))
 }
 
 #[inline]
@@ -394,13 +443,26 @@ mod tests {
         let cmd = tmp.path().join("cmdline");
         std::fs::write(
             &cmd,
-            b"/usr/bin/app\0--token=secret123\0--a=1\0--b=2\0--c=3\0--d=4\0--tls-cert=/etc/caddy/site.pem\0--crl\0/etc/ssl/mtls.crl\0",
+            b"/usr/bin/app\0--token=secret123\0--a=1\0--b=2\0--c=3\0--d=4\0--tls-cert=/etc/caddy/site.pem\0--crl\0/etc/ssl/mtls.crl\0--certificatesresolvers.le.acme.storage=/etc/traefik/acme.json\0-Djavax.net.ssl.keyStore=/etc/kafka/server.jks\0-Djavax.net.ssl.trustStore=/etc/ssl/certs/java/cacerts\0",
         )?;
-        let (preview, paths) = read_cmdline_info(&cmd);
-        if !preview.contains("--token=<REDACTED>")
-            || preview.contains("secret123")
-            || !paths.contains(&PathBuf::from("/etc/caddy/site.pem"))
-            || !paths.contains(&PathBuf::from("/etc/ssl/mtls.crl"))
+        let cmd_info = read_cmdline_info(&cmd);
+        if !cmd_info.preview.contains("--token=<REDACTED>")
+            || cmd_info.preview.contains("secret123")
+            || !cmd_info
+                .artifacts
+                .contains(&PathBuf::from("/etc/caddy/site.pem"))
+            || !cmd_info
+                .artifacts
+                .contains(&PathBuf::from("/etc/ssl/mtls.crl"))
+            || !cmd_info
+                .artifacts
+                .contains(&PathBuf::from("/etc/traefik/acme.json"))
+            || !cmd_info
+                .artifacts
+                .contains(&PathBuf::from("/etc/kafka/server.jks"))
+            || !cmd_info
+                .truststores
+                .contains(&PathBuf::from("/etc/ssl/certs/java/cacerts"))
         {
             return Err("cmdline artifact extraction or redaction failed".into());
         }

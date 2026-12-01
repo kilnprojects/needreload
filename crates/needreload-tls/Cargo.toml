@@ -15,12 +15,20 @@ description = "Bounded PEM/DER X.509 & SPKI key-match inspector plus multi-proto
 workspace = true
 
 [dependencies]
+aes = { workspace = true }
+cbc = { workspace = true }
+des = { workspace = true }
 hex = { workspace = true }
 memchr = { workspace = true }
 needreload-domain = { workspace = true }
+pbkdf2 = { workspace = true }
 rustix = { workspace = true }
 rustls = { workspace = true }
 rustls-pki-types = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha1 = { workspace = true }
+sha2 = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-rustls = { workspace = true }

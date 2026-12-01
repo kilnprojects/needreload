@@ -70,6 +70,7 @@ async fn e2e_live_tls_wire_disk_mismatch_and_sarif_openmetrics() -> TestResult {
         sni: Some(String::from("localhost")),
         expected_cert_path: Some(disk_cert_path),
         protocol: WireProtocol::RawTls,
+        client_auth: None,
     };
 
     let report = run_verify_wire(&target, "test-node", Duration::from_secs(2)).await?;
@@ -130,6 +131,7 @@ async fn e2e_postgres_ssl_request_protocol_upgrade_works() -> TestResult {
         sni: None,
         expected_cert_path: Some(disk_cert),
         protocol: WireProtocol::PostgresSslRequest,
+        client_auth: None,
     };
     let report = run_verify_wire(&target, "pg-node", Duration::from_secs(2)).await?;
     pg_task.abort();
@@ -330,6 +332,7 @@ async fn e2e_synthetic_proc_catches_k8s_subpath_env_drift_and_deleted_fd() -> Te
         max_concurrency: 4,
         probe_local_listeners: false,
         include_dormant_jobs: false,
+        ..ScanConfig::default()
     };
 
     let report = run_scan(&cfg, "synthetic-node").await?;
@@ -482,6 +485,7 @@ async fn e2e_smtp_starttls_and_healthy_preflight_work() -> TestResult {
             sni: None,
             expected_cert_path: Some(cert_path),
             protocol: WireProtocol::SmtpStarttls,
+            client_auth: None,
         },
         "mail-1",
         Duration::from_secs(2),
@@ -564,6 +568,7 @@ async fn e2e_draining_workers_nofile_deleted_mmap_and_cron() -> TestResult {
         max_concurrency: 2,
         probe_local_listeners: false,
         include_dormant_jobs: true,
+        ..ScanConfig::default()
     };
     let report = run_scan(&scan_cfg, "worker-node").await?;
     ensure(
@@ -618,6 +623,7 @@ async fn e2e_http_metrics_daemon_serves_endpoints_and_shuts_down() -> TestResult
         max_concurrency: 2,
         probe_local_listeners: false,
         include_dormant_jobs: false,
+        ..ScanConfig::default()
     };
 
     let token = CancellationToken::new();

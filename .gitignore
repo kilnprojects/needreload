@@ -16,3 +16,5 @@ mutants.out.old/
 .schemathesis/
 *.cpu
 .DS_Store
+.codegraph/
+.serena/

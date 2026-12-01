@@ -31,13 +31,30 @@ pub struct SystemdUnitEnvSpec {
     pub env_files: Vec<PathBuf>,
 }
 
+/// Combined result from a single bounded read of `/proc/<pid>/environ`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ProcEnvironSummary {
+    /// SHA-256 digests keyed by `KEY`.
+    pub digests: EnvDigestMap,
+    /// Non-secret CA truststore paths extracted from `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`,
+    /// `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `CARGO_HTTP_CAINFO`, and `PIP_CERT`.
+    pub truststore_paths: Vec<PathBuf>,
+}
+
+/// Reads `/proc/<pid>/environ` once cleanly and returns both secret digests and public truststore
+/// file overrides without retaining any plaintext secrets.
+#[must_use]
+pub fn read_proc_environ_summary(pid: u32, proc_base: &Path) -> Option<ProcEnvironSummary> {
+    let env_path = proc_base.join(pid.to_string()).join("environ");
+    let raw = read_proc_bounded(&env_path, MAX_ENV_BYTES)?;
+    Some(parse_nul_delimited_env_summary(&raw))
+}
+
 /// Reads `/proc/<pid>/environ` cleanly and hashes every `KEY=VALUE` entry into `EnvDigestMap`
 /// without retaining any plaintext value after function return.
 #[must_use]
 pub fn read_proc_environ_digests(pid: u32, proc_base: &Path) -> Option<EnvDigestMap> {
-    let env_path = proc_base.join(pid.to_string()).join("environ");
-    let raw = read_proc_bounded(&env_path, MAX_ENV_BYTES)?;
-    Some(parse_nul_delimited_env_digests(&raw))
+    read_proc_environ_summary(pid, proc_base).map(|summary| summary.digests)
 }
 
 /// Reads an `EnvironmentFile=` path cleanly with `O_NOFOLLOW` and returns per-key SHA-256 hashes.
@@ -305,8 +322,17 @@ fn parse_environment_file_paths(text: &str) -> Vec<PathBuf> {
     discovered
 }
 
-fn parse_nul_delimited_env_digests(raw: &[u8]) -> EnvDigestMap {
-    let mut map = EnvDigestMap::new();
+fn parse_nul_delimited_env_summary(raw: &[u8]) -> ProcEnvironSummary {
+    const TRUSTSTORE_ENV_KEYS: &[&[u8]] = &[
+        b"SSL_CERT_FILE",
+        b"SSL_CERT_DIR",
+        b"NODE_EXTRA_CA_CERTS",
+        b"REQUESTS_CA_BUNDLE",
+        b"CURL_CA_BUNDLE",
+        b"CARGO_HTTP_CAINFO",
+        b"PIP_CERT",
+    ];
+    let mut summary = ProcEnvironSummary::default();
     for item in raw.split(|&b| b == 0) {
         if item.is_empty() {
             continue;
@@ -314,10 +340,23 @@ fn parse_nul_delimited_env_digests(raw: &[u8]) -> EnvDigestMap {
         if let Some(kv) = split_eq_kv(item)
             && let Ok(key_str) = core::str::from_utf8(kv.key)
         {
-            map.insert(String::from(key_str), sha256_bytes(kv.val));
+            summary
+                .digests
+                .insert(String::from(key_str), sha256_bytes(kv.val));
+            if TRUSTSTORE_ENV_KEYS.contains(&kv.key)
+                && let Ok(val_str) = core::str::from_utf8(kv.val)
+            {
+                let trimmed = val_str.trim();
+                if trimmed.starts_with('/') {
+                    let pb = PathBuf::from(trimmed);
+                    if !summary.truststore_paths.contains(&pb) {
+                        summary.truststore_paths.push(pb);
+                    }
+                }
+            }
         }
     }
-    map
+    summary
 }
 
 fn parse_dotenv_digests(raw: &[u8]) -> EnvDigestMap {
@@ -529,11 +568,15 @@ mod tests {
         fs::create_dir_all(proc_root.join("77"))?;
         fs::write(
             proc_root.join("77/environ"),
-            b"PATH=/bin\0API_SECRET=nr_edge_secret_1\0",
+            b"PATH=/bin\0API_SECRET=nr_edge_secret_1\0NODE_EXTRA_CA_CERTS=/etc/ssl/custom-ca.pem\0",
         )?;
-        let digests = read_proc_environ_digests(77, &proc_root).ok_or("missing environ")?;
-        if !digests.contains_key("API_SECRET") {
-            return Err("missing API_SECRET digest".into());
+        let summary = read_proc_environ_summary(77, &proc_root).ok_or("missing environ summary")?;
+        if !summary.digests.contains_key("API_SECRET")
+            || !summary
+                .truststore_paths
+                .contains(&PathBuf::from("/etc/ssl/custom-ca.pem"))
+        {
+            return Err("missing API_SECRET digest or NODE_EXTRA_CA_CERTS truststore".into());
         }
         let needle = test_needle(b"nr_edge_secret_1")?;
         if scan_proc_environ_for_secret(77, &proc_root, &needle) != vec![String::from("API_SECRET")]

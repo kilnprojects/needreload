@@ -68,11 +68,42 @@ pub fn classify_expiry_severity(
     }
 }
 
+/// Formally verifies `NR022` process lineage symmetry and sibling protection (`SO_REUSEPORT` workers).
+pub fn verified_same_socket_lineage(
+    pid_a: u32,
+    ppid_a: u32,
+    same_comm: bool,
+    pid_b: u32,
+    ppid_b: u32,
+) -> (same_tree: bool)
+    ensures
+        (pid_a == pid_b) ==> same_tree,
+        (ppid_a == pid_b || ppid_b == pid_a) ==> same_tree,
+        (ppid_a > 2 && ppid_a == ppid_b && same_comm) ==> same_tree,
+        same_tree == (
+            pid_a == pid_b
+                || ppid_a == pid_b
+                || ppid_b == pid_a
+                || (ppid_a > 2 && ppid_a == ppid_b && same_comm)
+        ),
+{
+    pid_a == pid_b
+        || ppid_a == pid_b
+        || ppid_b == pid_a
+        || (ppid_a > 2 && ppid_a == ppid_b && same_comm)
+}
+
 pub fn main() {
     let p = verified_remaining_permille(36, 144);
     assert(p <= 1000);
     let sev = classify_expiry_severity(36, 144, 7, 21, 150, 333);
     assert(sev == 1 || sev == 2 || sev == 4);
+    let sibling = verified_same_socket_lineage(101, 100, true, 102, 100);
+    assert(sibling);
+    let master_worker = verified_same_socket_lineage(100, 1, true, 101, 100);
+    assert(master_worker);
+    let orphan_pair = verified_same_socket_lineage(100, 1, true, 200, 1);
+    assert(!orphan_pair);
 }
 
 } // verus!

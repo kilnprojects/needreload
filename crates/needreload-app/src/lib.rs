@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 pub mod audit_artifacts;
+pub mod audit_infra;
 pub mod config;
 pub mod doctor;
 pub mod engine;

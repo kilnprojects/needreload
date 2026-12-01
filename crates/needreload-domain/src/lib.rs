@@ -19,7 +19,7 @@ pub mod secret;
 pub use error::{DomainError, DomainResult};
 pub use finding::{
     CertIdentity, Finding, FindingKind, MountDriftEvidence, ProcessContext, RemediationAction,
-    ReportSummary, ScanReport, Severity, WireVsDiskEvidence,
+    ReportSummary, ScanReport, Severity, WireVsDiskEvidence, same_socket_lineage,
 };
 pub use metric::{AlignedCounter, ScanMetrics, ScanStatsSnapshot};
 pub use policy::{CertExpiryStatus, ExpiryPolicy};

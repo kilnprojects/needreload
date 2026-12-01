@@ -36,3 +36,4 @@ tempfile = { workspace = true }
 tokio = { workspace = true }
 tokio-rustls = { workspace = true }
 tokio-util = { workspace = true }
+zeroize = { workspace = true }

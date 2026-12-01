@@ -330,12 +330,54 @@ pub enum FindingKind {
         /// Correlation source (`cmdline`, `open_fd`, `ssh_host_cert`).
         detail: String,
     },
+    /// System CA truststore bundle is older than local anchor files or updated after daemon boot (`NR021`).
+    TruststoreAnchorDesync {
+        /// Compiled truststore bundle or env-configured CA bundle path.
+        bundle_path: String,
+        /// Newer anchor certificate or source directory triggering desync.
+        anchor_path: String,
+        /// Reason marker (`uncompiled_ca_anchors` or `process_started_before_truststore_update`).
+        detail: String,
+    },
+    /// Disjoint process lineages hold separate `LISTEN` sockets (`SO_REUSEPORT`/orphan master) on the same endpoint (`NR022`).
+    OrphanedSocketListenerConflict {
+        /// Contended IP:port endpoint (`0.0.0.0:443`, etc.).
+        endpoint: String,
+        /// Distinct competing master/daemon PIDs holding listening sockets on `endpoint`.
+        pids: Vec<u32>,
+        /// Distinct `/proc/net/tcp{,6}` socket inodes bound to `endpoint`.
+        inodes: Vec<u64>,
+    },
+    /// Kubernetes projected `ServiceAccount` token or JWT/lease artifact expired or near expiry (`NR023`).
+    ProjectedTokenOrLeaseAlert {
+        /// Path to mounted JWT/token artifact.
+        path: String,
+        /// Seconds remaining until `exp` (negative when already expired).
+        seconds_delta: i64,
+        /// Issuer claim summary (non-secret metadata).
+        issuer: String,
+        /// Alert marker (`token_expired`, `token_expiring_soon`, `token_not_yet_valid`).
+        detail: String,
+    },
+}
+
+/// Returns `true` when two live process contexts belong to the same master/worker supervision tree,
+/// preventing false `NR022` alerts on `systemd` socket activation or `SO_REUSEPORT` sibling workers.
+#[must_use]
+pub fn same_socket_lineage(a: &ProcessContext, b: &ProcessContext) -> bool {
+    if a.pid == b.pid {
+        return true;
+    }
+    if a.ppid == b.pid || b.ppid == a.pid {
+        return true;
+    }
+    a.ppid > 2 && a.ppid == b.ppid && a.comm == b.comm
 }
 
 /// Complete audit finding pairing root cause, process attribution, and safe remediation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Finding {
-    /// Deterministic rule code (`NR001..NR020`) stable across CLI, SARIF, and future UI.
+    /// Deterministic rule code (`NR001..NR023`) stable across CLI, SARIF, and future UI.
     pub rule_id: Cow<'static, str>,
     /// Severity level determining exit code and alert routing.
     pub severity: Severity,
@@ -524,5 +566,64 @@ mod tests {
         assert_eq!(Severity::Info.as_str(), "INFO");
         assert_eq!(Severity::Medium.sarif_level(), "warning");
         assert_eq!(Severity::Info.sarif_level(), "note");
+    }
+
+    #[test]
+    fn socket_lineage_allows_workers_and_flags_orphans() {
+        let mk = |pid: u32, ppid: u32, comm: &str| ProcessContext {
+            pid,
+            ppid,
+            uid: 0,
+            gid: 0,
+            comm: String::from(comm),
+            cmdline_preview: String::new(),
+            systemd_unit: None,
+            container_id: None,
+            runtime_kind: String::from("host"),
+            nofile_usage: None,
+        };
+        let master = mk(100, 1, "nginx");
+        let worker1 = mk(101, 100, "nginx");
+        let worker2 = mk(102, 100, "nginx");
+        let orphan = mk(55, 1, "nginx");
+        assert!(same_socket_lineage(&master, &worker1));
+        assert!(same_socket_lineage(&worker1, &worker2));
+        assert!(!same_socket_lineage(&master, &orphan));
+        assert!(!same_socket_lineage(&worker1, &orphan));
+    }
+
+    #[cfg(kani)]
+    #[kani::proof]
+    fn kani_socket_lineage_symmetry_and_worker_siblings() {
+        let pid_a: u32 = kani::any();
+        let ppid_a: u32 = kani::any();
+        let pid_b: u32 = kani::any();
+        let ppid_b: u32 = kani::any();
+        let a = ProcessContext {
+            pid: pid_a,
+            ppid: ppid_a,
+            uid: 0,
+            gid: 0,
+            comm: String::from("worker"),
+            cmdline_preview: String::new(),
+            systemd_unit: None,
+            container_id: None,
+            runtime_kind: String::from("host"),
+            nofile_usage: None,
+        };
+        let b = ProcessContext {
+            pid: pid_b,
+            ppid: ppid_b,
+            uid: 0,
+            gid: 0,
+            comm: String::from("worker"),
+            cmdline_preview: String::new(),
+            systemd_unit: None,
+            container_id: None,
+            runtime_kind: String::from("host"),
+            nofile_usage: None,
+        };
+        assert!(same_socket_lineage(&a, &a));
+        assert_eq!(same_socket_lineage(&a, &b), same_socket_lineage(&b, &a));
     }
 }

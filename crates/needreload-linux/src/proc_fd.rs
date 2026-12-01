@@ -81,16 +81,25 @@ pub fn is_credential_or_tls_path(path: &str) -> bool {
 }
 
 #[inline]
-fn is_system_ca_bundle(bytes: &[u8]) -> bool {
+pub(crate) fn is_system_ca_bundle(bytes: &[u8]) -> bool {
     const TRUST_STORES: &[&[u8]] = &[
         b"/ca-certificates.crt",
         b"/ca-bundle.crt",
         b"/ca-bundle.trust.crt",
         b"/tls-ca-bundle.pem",
+        b"/cacerts",
     ];
     TRUST_STORES
         .iter()
         .any(|suffix| ends_with_ignore_ascii_case(bytes, suffix))
+}
+
+/// Returns `true` when `path` is a system-wide consolidated CA bundle (`ca-certificates.crt`,
+/// `ca-bundle.crt`, JVM `cacerts`, etc.) that should not be audited as a server leaf certificate.
+#[inline]
+#[must_use]
+pub fn is_system_ca_bundle_path(path: &str) -> bool {
+    is_system_ca_bundle(path.as_bytes())
 }
 
 #[inline]

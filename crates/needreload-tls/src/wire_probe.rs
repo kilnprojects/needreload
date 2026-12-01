@@ -3,6 +3,7 @@
 
 use std::{
     net::SocketAddr,
+    path::PathBuf,
     sync::{Arc, OnceLock},
     time::Duration,
 };
@@ -12,7 +13,7 @@ use rustls::{
     ClientConfig, DigitallySignedStruct, SignatureScheme,
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
     crypto::{CryptoProvider, ring::default_provider},
-    pki_types::{CertificateDer, ServerName, UnixTime},
+    pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime, pem::PemObject as _},
 };
 use tokio::{
     io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader},
@@ -24,9 +25,23 @@ use tokio_rustls::TlsConnector;
 use x509_parser::prelude::{ASN1Time, FromDer as _};
 
 use crate::{
-    cert_disk::identity_from_der_chain,
+    cert_disk::{
+        ChainMemberExpiry, chain_intermediates_earliest_expiry, identity_from_der_chain,
+        read_bounded_tls_file,
+    },
     error::{TlsInspectError, TlsInspectResult},
 };
+
+const MAX_CLIENT_AUTH_BYTES: usize = 256 * 1024;
+
+/// Optional client certificate + private key pair used for strict mutual-TLS (`mTLS`) probes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientAuthSpec {
+    /// Path to PEM client certificate chain presented in TLS `Certificate` message.
+    pub cert_path: PathBuf,
+    /// Path to PEM/PKCS#8 private key matching `cert_path`.
+    pub key_path: PathBuf,
+}
 
 /// Wire protocol framing used to negotiate TLS with a local or remote socket.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,6 +108,8 @@ pub struct WireProbeOutcome {
     pub alpn: Option<String>,
     /// Extracted X.509 leaf identity from the live TLS handshake.
     pub cert: CertIdentity,
+    /// Earliest expiring intermediate CA certificate inside the wire chain (`2 <= len <= 16`).
+    pub earliest_intermediate: Option<ChainMemberExpiry>,
     /// True if server presented a non-self-signed leaf with chain length 1.
     pub incomplete_chain: bool,
     /// Parsed metadata from any OCSP response stapled by the server, if present.
@@ -180,6 +197,25 @@ pub async fn probe_endpoint(
     proto: WireProtocol,
     probe_timeout: Duration,
 ) -> TlsInspectResult<WireProbeOutcome> {
+    probe_endpoint_with_auth(bind_addr, sni_override, proto, None, probe_timeout).await
+}
+
+/// Executes a time-bounded TLS/STARTTLS handshake with optional mutual-TLS (`mTLS`) client
+/// identity and returns the live certificate chain.
+///
+/// # Errors
+/// Returns [`TlsInspectError`] if client identity loading, protocol upgrade, or TLS handshake fails.
+pub async fn probe_endpoint_with_auth(
+    bind_addr: SocketAddr,
+    sni_override: Option<&str>,
+    proto: WireProtocol,
+    client_auth: Option<&ClientAuthSpec>,
+    probe_timeout: Duration,
+) -> TlsInspectResult<WireProbeOutcome> {
+    let loaded_client_auth = match client_auth {
+        Some(spec) => Some(load_client_auth_material(spec)?),
+        None => None,
+    };
     let connect_addr = normalize_connect_addr(bind_addr);
     let resolved_proto = proto.resolve_for_port(connect_addr.port());
     let endpoint_label = connect_addr.to_string();
@@ -207,6 +243,7 @@ pub async fn probe_endpoint(
             sni_override,
             resolved_proto,
             &endpoint_label,
+            loaded_client_auth,
         )
         .await
     })
@@ -221,6 +258,29 @@ pub async fn probe_endpoint(
     })?
 }
 
+type ClientAuthMaterial = (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>);
+
+fn load_client_auth_material(spec: &ClientAuthSpec) -> TlsInspectResult<ClientAuthMaterial> {
+    let cert_raw = read_bounded_tls_file(&spec.cert_path, MAX_CLIENT_AUTH_BYTES)?;
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&cert_raw)
+        .flatten()
+        .collect();
+    if certs.is_empty() {
+        return Err(TlsInspectError::InvalidCertificate {
+            origin: spec.cert_path.display().to_string().into_boxed_str(),
+            detail: Box::from("client auth certificate file contained no PEM certificates"),
+        });
+    }
+    let key_raw = read_bounded_tls_file(&spec.key_path, MAX_CLIENT_AUTH_BYTES)?;
+    let key = PrivateKeyDer::from_pem_slice(&key_raw)
+        .or_else(|_| PrivateKeyDer::try_from(key_raw.to_vec()).map_err(ToOwned::to_owned))
+        .map_err(|err| TlsInspectError::InvalidPrivateKey {
+            path: spec.key_path.display().to_string().into_boxed_str(),
+            detail: Box::from(err.as_str()),
+        })?;
+    Ok((certs, key))
+}
+
 #[inline]
 fn shared_crypto_provider() -> Arc<CryptoProvider> {
     static PROVIDER: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
@@ -233,20 +293,29 @@ async fn perform_tls_capture(
     sni_override: Option<&str>,
     resolved_proto: &'static str,
     endpoint_label: &str,
+    client_auth: Option<ClientAuthMaterial>,
 ) -> TlsInspectResult<WireProbeOutcome> {
     let verifier = Arc::new(CaptureWireChainVerifier::new());
     let provider = shared_crypto_provider();
     let verifier_owned: Arc<CaptureWireChainVerifier> = Arc::clone(&verifier);
     let verifier_trait: Arc<dyn ServerCertVerifier> = verifier_owned;
-    let mut cfg = ClientConfig::builder_with_provider(provider)
+    let base_builder = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|err| TlsInspectError::WireProbeFailed {
             endpoint: Box::from(endpoint_label),
             detail: err.to_string().into_boxed_str(),
         })?
         .dangerous()
-        .with_custom_certificate_verifier(verifier_trait)
-        .with_no_client_auth();
+        .with_custom_certificate_verifier(verifier_trait);
+    let mut cfg = match client_auth {
+        Some((certs, key)) => base_builder
+            .with_client_auth_cert(certs, key)
+            .map_err(|err| TlsInspectError::InvalidPrivateKey {
+                path: Box::from(endpoint_label),
+                detail: err.to_string().into_boxed_str(),
+            })?,
+        None => base_builder.with_no_client_auth(),
+    };
     cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
 
     let server_name = build_server_name(sni_override, connect_addr);
@@ -276,12 +345,14 @@ async fn perform_tls_capture(
             })?;
 
     let (cert, incomplete_chain) = identity_from_der_chain(&chain, endpoint_label)?;
+    let earliest_intermediate = chain_intermediates_earliest_expiry(&chain);
     let ocsp_staple = parse_ocsp_staple_info(&ocsp_raw);
     Ok(WireProbeOutcome {
         endpoint: connect_addr,
         protocol: resolved_proto,
         alpn,
         cert,
+        earliest_intermediate,
         incomplete_chain,
         ocsp_staple,
     })
@@ -824,7 +895,7 @@ mod tests {
     async fn captures_live_tls_stapled_ocsp_response() -> Result<(), Box<dyn core::error::Error>> {
         let pair = rcgen::generate_simple_self_signed(vec![String::from("127.0.0.1")])?;
         let ocsp_der = build_synthetic_ocsp(0x80, b"20200101000000Z", Some(b"20210101000000Z"));
-        let key_der = rustls::pki_types::PrivateKeyDer::try_from(pair.signing_key.serialize_der())
+        let key_der = PrivateKeyDer::try_from(pair.signing_key.serialize_der())
             .map_err(|e| format!("key der: {e}"))?;
         let server_cfg = rustls::ServerConfig::builder_with_provider(shared_crypto_provider())
             .with_safe_default_protocol_versions()?
@@ -878,7 +949,7 @@ mod tests {
     async fn upgrades_imap_ldap_and_mysql_tls_handshakes() -> Result<(), Box<dyn core::error::Error>>
     {
         let pair = rcgen::generate_simple_self_signed(vec![String::from("127.0.0.1")])?;
-        let key_der = rustls::pki_types::PrivateKeyDer::try_from(pair.signing_key.serialize_der())
+        let key_der = PrivateKeyDer::try_from(pair.signing_key.serialize_der())
             .map_err(|e| format!("key der: {e}"))?;
         let srv_cfg = Arc::new(
             rustls::ServerConfig::builder_with_provider(shared_crypto_provider())

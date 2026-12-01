@@ -25,14 +25,16 @@ pub use container::{
 };
 pub use cron::{DormantJobEntry, scan_scheduled_jobs};
 pub use environ::{
-    DriftedEnvFile, EnvDigestMap, SystemdUnitEnvSpec, compare_process_env_against_files,
-    hash_env_file_bounded, read_proc_environ_digests, scan_systemd_unit_specs,
-    scan_systemd_unit_specs_for, scan_unit_for_secret,
+    DriftedEnvFile, EnvDigestMap, ProcEnvironSummary, SystemdUnitEnvSpec,
+    compare_process_env_against_files, hash_env_file_bounded, read_proc_environ_digests,
+    read_proc_environ_summary, scan_systemd_unit_specs, scan_systemd_unit_specs_for,
+    scan_unit_for_secret,
 };
 pub use error::{LinuxIoError, LinuxIoResult};
 pub use mountinfo::{BindMountEntry, check_mount_drift, parse_mountinfo_bytes};
 pub use proc_fd::{
     FdInspection, OpenFdSnapshot, OpenSecretFd, inspect_pid_fds, is_credential_or_tls_path,
+    is_system_ca_bundle_path,
 };
 pub use proc_maps::{MappedDeletedArtifact, parse_maps_bytes, scan_pid_maps};
 pub use proc_net::{

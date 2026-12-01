@@ -87,7 +87,7 @@ async fn dispatch(command: Commands) -> CliResult<u8> {
 
     match command {
         Commands::Scan(args) => exec_scan(args, &host).await,
-        Commands::VerifyWire(args) => exec_verify_wire(args, &host).await,
+        Commands::VerifyWire(args) => Box::pin(exec_verify_wire(args, &host)).await,
         Commands::Preflight(args) => exec_preflight(args, &host),
         Commands::RevokeCheck(args) => exec_revoke_check(args, &host),
         Commands::Serve(args) => exec_serve(args, host).await,
@@ -143,11 +143,19 @@ fn exec_doctor(args: &DoctorArgs) -> CliResult<u8> {
 }
 
 fn build_verify_wire_target(args: VerifyWireArgs) -> WireTargetSpec {
+    let client_auth = match (args.client_cert, args.client_key) {
+        (Some(cert_path), Some(key_path)) => Some(needreload_tls::ClientAuthSpec {
+            cert_path,
+            key_path,
+        }),
+        _ => None,
+    };
     WireTargetSpec {
         addr: args.addr,
         sni: args.sni,
         expected_cert_path: args.cert,
         protocol: args.proto.into(),
+        client_auth,
     }
 }
 
@@ -199,6 +207,21 @@ fn build_scan_config(args: ScanArgs) -> CliResult<ScanConfig> {
         Vec::new()
     };
 
+    let mut keystore_passwords: Vec<Zeroizing<String>> = args
+        .keystore_passwords
+        .into_iter()
+        .map(Zeroizing::new)
+        .collect();
+    for pass_file in args.keystore_pass_files {
+        let raw = Zeroizing::new(std::fs::read_to_string(&pass_file)?);
+        for line in raw.lines() {
+            let trimmed = line.trim_end_matches('\r');
+            if !trimmed.is_empty() {
+                keystore_passwords.push(Zeroizing::new(String::from(trimmed)));
+            }
+        }
+    }
+
     Ok(ScanConfig {
         proc_root: args.proc_root,
         host_fs_prefix: args.host_prefix,
@@ -209,6 +232,9 @@ fn build_scan_config(args: ScanArgs) -> CliResult<ScanConfig> {
         probe_local_listeners: !args.no_local_wire,
         include_dormant_jobs: !args.no_cron,
         ssh_dirs,
+        keystore_passwords,
+        check_truststore_anchors: !args.no_truststore,
+        max_sni_probes_per_listener: args.max_sni_probes,
         ..ScanConfig::default()
     })
 }
@@ -303,6 +329,10 @@ mod tests {
             warn_pct: 40,
             critical_pct: 10,
             timeout_ms: 900,
+            keystore_passwords: Vec::new(),
+            keystore_pass_files: Vec::new(),
+            no_truststore: false,
+            max_sni_probes: 8,
         };
         let cfg = build_scan_config(args)?;
         if cfg.probe_timeout != Duration::from_millis(900)
@@ -367,6 +397,10 @@ mod tests {
             warn_pct: 33,
             critical_pct: 15,
             timeout_ms: 200,
+            keystore_passwords: Vec::new(),
+            keystore_pass_files: Vec::new(),
+            no_truststore: true,
+            max_sni_probes: 0,
         })))
         .await?;
         if scan_code != 0 {
@@ -395,6 +429,8 @@ mod tests {
             addr: "127.0.0.1:5432".parse()?,
             cert: Some(PathBuf::from("/etc/ssl/srv.pem")),
             sni: Some(String::from("db.internal")),
+            client_cert: None,
+            client_key: None,
             proto: cli::CliWireProtocol::Postgres,
             timeout_ms: 500,
             format: OutputFormat::Json,
@@ -428,6 +464,8 @@ mod tests {
             addr: "127.0.0.1:1".parse()?,
             cert: None,
             sni: None,
+            client_cert: None,
+            client_key: None,
             proto: cli::CliWireProtocol::Tls,
             timeout_ms: 50,
             format: OutputFormat::Json,

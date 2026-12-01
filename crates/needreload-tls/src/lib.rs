@@ -8,6 +8,9 @@
 pub mod artifacts;
 pub mod cert_disk;
 pub mod error;
+pub mod keystores;
+#[doc(hidden)]
+pub mod pkcs12;
 pub mod wire_probe;
 
 pub use artifacts::{
@@ -16,9 +19,17 @@ pub use artifacts::{
 };
 
 pub use cert_disk::{
-    DiskCertCache, KeyInspectionSummary, ParsedCertBundle, extract_first_cert_der,
-    inspect_pem_or_der_file, inspect_private_key_file, parse_cert_chain_bytes,
-    read_bounded_cert_chain_ders, verify_cert_and_key_pair,
+    ChainMemberExpiry, DiskCertCache, EmbeddedKeySummary, KeyInspectionSummary, ParsedCertBundle,
+    extract_first_cert_der, inspect_pem_or_der_file, inspect_private_key_file,
+    parse_cert_chain_bytes, read_bounded_cert_chain_ders, verify_cert_and_key_pair,
 };
 pub use error::{TlsInspectError, TlsInspectResult};
-pub use wire_probe::{OcspStapleInfo, WireProbeOutcome, WireProtocol, probe_endpoint};
+pub use keystores::{
+    AcmeCertEntry, AcmeStoreInspectionSummary, JwtTokenSummary, KeystoreCertEntry,
+    KeystoreFormatKind, KeystoreInspectionSummary, inspect_jwt_token_file, inspect_keystore_file,
+    inspect_traefik_acme_json,
+};
+pub use wire_probe::{
+    ClientAuthSpec, OcspStapleInfo, WireProbeOutcome, WireProtocol, probe_endpoint,
+    probe_endpoint_with_auth,
+};

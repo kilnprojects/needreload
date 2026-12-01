@@ -3,7 +3,8 @@
 use std::{net::SocketAddr, path::PathBuf, time::Duration};
 
 use needreload_domain::ExpiryPolicy;
-use needreload_tls::WireProtocol;
+use needreload_tls::{ClientAuthSpec, WireProtocol};
+use zeroize::Zeroizing;
 
 /// Target service profile used during `preflight` checks to catch daemon-specific reload traps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -34,10 +35,16 @@ pub struct WireTargetSpec {
     pub expected_cert_path: Option<PathBuf>,
     /// Wire negotiation protocol.
     pub protocol: WireProtocol,
+    /// Optional mTLS client certificate + key for authenticating against client-auth-gated listeners.
+    pub client_auth: Option<ClientAuthSpec>,
 }
 
 /// Runtime parameters governing `needreload scan`.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent runtime scan feature flags (local wire, cron, truststore anchors)"
+)]
 pub struct ScanConfig {
     /// Root path to Linux `procfs` (default `/proc`).
     pub proc_root: PathBuf,
@@ -67,6 +74,12 @@ pub struct ScanConfig {
     /// Maximum age in seconds before an unrotated TLS session ticket encryption key (`NR017`)
     /// compromises Forward Secrecy (default 7 days).
     pub ticket_key_max_age_secs: u64,
+    /// Optional passphrases used when inspecting encrypted `PKCS#12` (`.p12`/`.pfx`) archives.
+    pub keystore_passwords: Vec<Zeroizing<String>>,
+    /// Whether to inspect system CA anchor directories vs compiled CA bundles (`NR021`).
+    pub check_truststore_anchors: bool,
+    /// Maximum SAN-derived SNI virtual-host probes expanded per listening socket (`0` disables).
+    pub max_sni_probes_per_listener: usize,
 }
 
 impl Default for ScanConfig {
@@ -93,6 +106,9 @@ impl Default for ScanConfig {
             include_dormant_jobs: true,
             ssh_dirs: vec![PathBuf::from("/etc/ssh")],
             ticket_key_max_age_secs: 7 * 86_400,
+            keystore_passwords: Vec::new(),
+            check_truststore_anchors: true,
+            max_sni_probes_per_listener: 8,
         }
     }
 }

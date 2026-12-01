@@ -27,11 +27,39 @@ struct FileMetaKey {
     size: u64,
 }
 
+/// Earliest validity boundary found among intermediate CA certificates (`chain[1..]`)
+/// inside a bounded non-root certificate chain (`len <= 16`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChainMemberExpiry {
+    /// Subject distinguished name of the intermediate CA closest to expiry.
+    pub subject: String,
+    /// `NotBefore` UNIX timestamp seconds.
+    pub not_before_unix: i64,
+    /// `NotAfter` UNIX timestamp seconds.
+    pub not_after_unix: i64,
+    /// Zero-based position inside the chain (`>= 1`).
+    pub chain_index: usize,
+}
+
+/// Private-key summary extracted when a combined PEM bundle (`HAProxy`/`hitch`/`stunnel`)
+/// embeds a private key alongside certificates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmbeddedKeySummary {
+    /// Lowercase hex SHA-256 of SubjectPublicKeyInfo derived from the embedded private key.
+    pub spki_sha256_hex: Option<String>,
+    /// True when PEM block is passphrase-encrypted (`ENCRYPTED PRIVATE KEY`).
+    pub is_encrypted: bool,
+}
+
 /// Parsed X.509 certificate chain and file metadata cached per unique inode generation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedCertBundle {
     /// Leaf certificate metadata and SPKI SHA-256 fingerprint.
     pub leaf: CertIdentity,
+    /// Earliest expiring intermediate CA certificate inside the bundle, if `2 <= chain_len <= 16`.
+    pub earliest_intermediate: Option<ChainMemberExpiry>,
+    /// Embedded private key summary if this PEM file is a combined cert+key bundle (`HAProxy`).
+    pub embedded_key: Option<EmbeddedKeySummary>,
     /// True if leaf issuer differs from subject while `chain_len < 2`.
     pub incomplete_chain: bool,
     /// POSIX permission bits (`mode & 0o7777`).
@@ -126,10 +154,21 @@ pub fn inspect_pem_or_der_file(
         .add(u64::try_from(raw.len()).unwrap_or(u64::MAX));
 
     let source_name = path.display().to_string();
-    let (leaf, incomplete_chain) = parse_cert_chain_bytes(&raw, &source_name)?;
+    let ders = extract_cert_ders(&raw, &source_name);
+    if ders.is_empty() {
+        return Err(TlsInspectError::InvalidCertificate {
+            origin: Box::from(source_name.as_str()),
+            detail: Box::from("no PEM CERTIFICATE blocks or valid X.509 DER found"),
+        });
+    }
+    let (leaf, incomplete_chain) = identity_from_der_chain(&ders, &source_name)?;
+    let earliest_intermediate = chain_intermediates_earliest_expiry(&ders);
+    let embedded_key = detect_embedded_pem_key(&raw, path);
 
     Ok(ParsedCertBundle {
         leaf,
+        earliest_intermediate,
+        embedded_key,
         incomplete_chain,
         mode: meta.mode() & 0o7777,
         owner_uid: meta.uid(),
@@ -204,6 +243,36 @@ pub fn identity_from_der_chain(
     };
 
     Ok((identity, incomplete_chain))
+}
+
+/// Scans intermediate CA entries (`chain[1..]`) in bounded chains (`<= 16` certs).
+///
+/// Catches silent intermediate expiry while ignoring large system root trust bundles.
+#[must_use]
+pub fn chain_intermediates_earliest_expiry(
+    chain: &[CertificateDer<'_>],
+) -> Option<ChainMemberExpiry> {
+    if chain.len() < 2 || chain.len() > 16 {
+        return None;
+    }
+    let mut best: Option<ChainMemberExpiry> = None;
+    for (idx, der) in chain.iter().enumerate().skip(1) {
+        let Ok((_, cert)) = X509Certificate::from_der(der.as_ref()) else {
+            continue;
+        };
+        let nb = cert.validity().not_before.timestamp();
+        let na = cert.validity().not_after.timestamp();
+        let take = best.as_ref().is_none_or(|cur| na < cur.not_after_unix);
+        if take {
+            best = Some(ChainMemberExpiry {
+                subject: cert.subject().to_string(),
+                not_before_unix: nb,
+                not_after_unix: na,
+                chain_index: idx,
+            });
+        }
+    }
+    best
 }
 
 /// Inspects a private key file inside `Zeroizing` RAM without ever leaking private material,
@@ -306,6 +375,21 @@ fn extract_cert_ders(raw: &[u8], _source: &str) -> Vec<CertificateDer<'static>> 
     ders
 }
 
+fn detect_embedded_pem_key(raw: &[u8], path: &Path) -> Option<EmbeddedKeySummary> {
+    if is_encrypted_key_payload(raw) {
+        return Some(EmbeddedKeySummary {
+            spki_sha256_hex: None,
+            is_encrypted: true,
+        });
+    }
+    let key_der = PrivateKeyDer::from_pem_slice(raw).ok()?;
+    let spki_sha256_hex = spki_hex_from_der(&key_der, path).ok().flatten();
+    Some(EmbeddedKeySummary {
+        spki_sha256_hex,
+        is_encrypted: false,
+    })
+}
+
 fn derive_spki_hex_from_key_bytes(raw: &[u8], path: &Path) -> TlsInspectResult<Option<String>> {
     let key_der = PrivateKeyDer::from_pem_slice(raw)
         .or_else(|_| PrivateKeyDer::try_from(raw.to_vec()).map_err(ToOwned::to_owned))
@@ -314,7 +398,11 @@ fn derive_spki_hex_from_key_bytes(raw: &[u8], path: &Path) -> TlsInspectResult<O
             detail: Box::from(err.as_str()),
         })?;
 
-    let signing_key = rustls::crypto::ring::sign::any_supported_type(&key_der).map_err(|err| {
+    spki_hex_from_der(&key_der, path)
+}
+
+fn spki_hex_from_der(key_der: &PrivateKeyDer<'_>, path: &Path) -> TlsInspectResult<Option<String>> {
+    let signing_key = rustls::crypto::ring::sign::any_supported_type(key_der).map_err(|err| {
         TlsInspectError::InvalidPrivateKey {
             path: path.display().to_string().into_boxed_str(),
             detail: err.to_string().into_boxed_str(),
@@ -454,6 +542,22 @@ mod tests {
         let enc_summary = inspect_private_key_file(&enc_key_path)?;
         if !enc_summary.is_encrypted || enc_summary.spki_sha256_hex.is_some() {
             return Err("encrypted PKCS8 trap not detected".into());
+        }
+
+        let combined_bad = tmp.path().join("haproxy.pem");
+        fs::write(
+            &combined_bad,
+            format!("{}{}", ck_a.cert.pem(), ck_b.signing_key.serialize_pem()),
+        )?;
+        let combined_meta = fs::metadata(&combined_bad)?;
+        let parsed_combined = inspect_pem_or_der_file(&combined_bad, &combined_meta, &metrics)?;
+        let embedded = parsed_combined
+            .embedded_key
+            .ok_or("expected embedded private key detection in combined PEM")?;
+        if embedded.spki_sha256_hex.as_deref()
+            == Some(parsed_combined.leaf.spki_sha256_hex.as_str())
+        {
+            return Err("combined PEM with mismatched key should have distinct SPKI".into());
         }
         Ok(())
     }

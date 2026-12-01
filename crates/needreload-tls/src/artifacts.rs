@@ -295,7 +295,15 @@ const fn trim_ascii_ws(mut s: &[u8]) -> &[u8] {
     s
 }
 
-fn decode_base64_lines(input: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn decode_base64_lines(input: &[u8]) -> Option<Vec<u8>> {
+    decode_b64_with(input, decode_b64_char)
+}
+
+pub(crate) fn decode_base64url(input: &[u8]) -> Option<Vec<u8>> {
+    decode_b64_with(input, decode_b64url_char)
+}
+
+fn decode_b64_with(input: &[u8], mapper: fn(u8) -> Option<u8>) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity((input.len() / 4).saturating_mul(3).saturating_add(4));
     let mut acc = 0_u32;
     let mut bits = 0_u8;
@@ -315,7 +323,7 @@ fn decode_base64_lines(input: &[u8]) -> Option<Vec<u8>> {
         if padding > 0 {
             return None;
         }
-        let val = decode_b64_char(b)?;
+        let val = mapper(b)?;
         acc = (acc << 6) | u32::from(val);
         bits = bits.saturating_add(6);
         if bits >= 8 {
@@ -338,6 +346,36 @@ const fn decode_b64_char(b: u8) -> Option<u8> {
     }
 }
 
+const fn decode_b64url_char(b: u8) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b.saturating_sub(b'A')),
+        b'a'..=b'z' => Some(b.saturating_sub(b'a').saturating_add(26)),
+        b'0'..=b'9' => Some(b.saturating_sub(b'0').saturating_add(52)),
+        b'-' => Some(62),
+        b'_' => Some(63),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn encode_b64_test(bytes: &[u8]) -> String {
+    const ALPHA: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let b0 = u32::from(chunk.first().copied().unwrap_or(0));
+        let b1 = u32::from(chunk.get(1).copied().unwrap_or(0));
+        let b2 = u32::from(chunk.get(2).copied().unwrap_or(0));
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        let idx = |shift: u32| usize::try_from((n >> shift) & 0x3f).unwrap_or(0);
+        let ch = |i: usize| char::from(ALPHA.get(i).copied().unwrap_or(b'A'));
+        out.push(ch(idx(18)));
+        out.push(ch(idx(12)));
+        out.push(if chunk.len() > 1 { ch(idx(6)) } else { '=' });
+        out.push(if chunk.len() > 2 { ch(idx(0)) } else { '=' });
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::PermissionsExt as _;
@@ -351,22 +389,7 @@ mod tests {
     }
 
     fn encode_b64(bytes: &[u8]) -> String {
-        const ALPHA: &[u8; 64] =
-            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let mut out = String::new();
-        for chunk in bytes.chunks(3) {
-            let b0 = u32::from(chunk.first().copied().unwrap_or(0));
-            let b1 = u32::from(chunk.get(1).copied().unwrap_or(0));
-            let b2 = u32::from(chunk.get(2).copied().unwrap_or(0));
-            let n = (b0 << 16) | (b1 << 8) | b2;
-            let idx = |shift: u32| usize::try_from((n >> shift) & 0x3f).unwrap_or(0);
-            let ch = |i: usize| char::from(ALPHA.get(i).copied().unwrap_or(b'A'));
-            out.push(ch(idx(18)));
-            out.push(ch(idx(12)));
-            out.push(if chunk.len() > 1 { ch(idx(6)) } else { '=' });
-            out.push(if chunk.len() > 2 { ch(idx(0)) } else { '=' });
-        }
-        out
+        encode_b64_test(bytes)
     }
 
     #[test]

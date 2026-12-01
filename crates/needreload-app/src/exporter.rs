@@ -218,14 +218,19 @@ fn extract_artifact_uri(finding: &needreload_domain::Finding) -> &str {
         | FindingKind::StaleSessionTicketKey { path, .. }
         | FindingKind::StaleCrlOrTruststore { path, .. }
         | FindingKind::SshCertificateAlert { path, .. }
-        | FindingKind::DiskArtifactMutatedAfterBoot { path, .. } => path.as_str(),
+        | FindingKind::DiskArtifactMutatedAfterBoot { path, .. }
+        | FindingKind::ProjectedTokenOrLeaseAlert { path, .. }
+        | FindingKind::TruststoreAnchorDesync {
+            anchor_path: path, ..
+        } => path.as_str(),
         FindingKind::ContainerBindMountFreeze(ev) => ev.container_target_path.as_str(),
         FindingKind::WireDiskCertMismatch(ev) => ev.disk_path.as_str(),
         FindingKind::PartialRotationMismatch { cert_path, .. } => cert_path.as_str(),
         FindingKind::EncryptedKeyReloadTrap { key_path } => key_path.as_str(),
         FindingKind::IncompleteCertChain { target, .. }
         | FindingKind::CertificateLifecycleAlert { target, .. } => target.as_str(),
-        FindingKind::StaleOcspStaple { endpoint, .. } => endpoint.as_str(),
+        FindingKind::StaleOcspStaple { endpoint, .. }
+        | FindingKind::OrphanedSocketListenerConflict { endpoint, .. } => endpoint.as_str(),
         FindingKind::WorkerNofileExhaustion { .. } | FindingKind::StaleDrainingWorkers { .. } => {
             "/proc"
         },
@@ -275,6 +280,15 @@ fn rule_description(rule_id: &str) -> &'static str {
         "NR019" => "OpenSSH host or user certificate expired, not yet valid, or near expiry",
         "NR020" => {
             "Read-and-close daemon booted before on-disk cert/key/CRL/SSH artifact was updated"
+        },
+        "NR021" => {
+            "Uncompiled CA anchor or post-boot truststore update not reloaded by running process"
+        },
+        "NR022" => {
+            "Disjoint listener masters hold different socket inodes on the same IP:port (orphan / SO_REUSEPORT conflict)"
+        },
+        "NR023" => {
+            "Mounted JWT or Kubernetes projected ServiceAccount token is expired or nearing hard expiry"
         },
         _ => "needreload finding",
     }
@@ -331,6 +345,7 @@ mod tests {
         let mut items = sample_tls_rule_kinds();
         items.extend(sample_process_and_secret_rule_kinds());
         items.extend(sample_extended_rule_kinds());
+        items.extend(sample_infra_rule_kinds());
         items
             .into_iter()
             .map(|(rule, details)| Finding {
@@ -519,6 +534,36 @@ mod tests {
                     process_started_unix: 100,
                     file_mtime_secs: 200,
                     detail: String::from("cmdline"),
+                },
+            ),
+        ]
+    }
+
+    fn sample_infra_rule_kinds() -> Vec<(&'static str, FindingKind)> {
+        vec![
+            (
+                "NR021",
+                FindingKind::TruststoreAnchorDesync {
+                    bundle_path: String::from("/etc/ssl/certs/ca-certificates.crt"),
+                    anchor_path: String::from("/usr/local/share/ca-certificates/corp.crt"),
+                    detail: String::from("anchor_newer_than_compiled_bundle"),
+                },
+            ),
+            (
+                "NR022",
+                FindingKind::OrphanedSocketListenerConflict {
+                    endpoint: String::from("0.0.0.0:443"),
+                    pids: vec![101, 202],
+                    inodes: vec![1111, 2222],
+                },
+            ),
+            (
+                "NR023",
+                FindingKind::ProjectedTokenOrLeaseAlert {
+                    path: String::from("/var/run/secrets/kubernetes.io/serviceaccount/token"),
+                    seconds_delta: -60,
+                    issuer: String::from("https://kubernetes.default.svc"),
+                    detail: String::from("expired"),
                 },
             ),
             (

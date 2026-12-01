@@ -136,7 +136,7 @@ pub(crate) enum Commands {
 #[derive(Debug, Parser)]
 #[expect(
     clippy::struct_excessive_bools,
-    reason = "independent CLI opt-out flags for clap (--no-local-wire, --no-cron, --no-ssh)"
+    reason = "independent CLI opt-out flags for clap (--no-local-wire, --no-cron, --no-ssh, --no-truststore)"
 )]
 pub(crate) struct ScanArgs {
     /// Output format.
@@ -194,6 +194,22 @@ pub(crate) struct ScanArgs {
     /// Wire probe timeout in milliseconds.
     #[arg(long, default_value_t = 1500)]
     pub timeout_ms: u64,
+
+    /// Optional passphrase(s) to decrypt password-protected PKCS#12 (`.p12`/`.pfx`) archives.
+    #[arg(long = "keystore-pass", value_name = "PASS")]
+    pub keystore_passwords: Vec<String>,
+
+    /// Files containing passphrases (newline-delimited) for PKCS#12 archives without CLI leakage.
+    #[arg(long = "keystore-pass-file", value_name = "PATH")]
+    pub keystore_pass_files: Vec<PathBuf>,
+
+    /// Disable system CA truststore anchor desync check (`NR021`).
+    #[arg(long, default_value_t = false)]
+    pub no_truststore: bool,
+
+    /// Maximum SAN-derived SNI virtual-host probes expanded per TLS listener (`0` disables).
+    #[arg(long, default_value_t = 8)]
+    pub max_sni_probes: usize,
 }
 
 /// Arguments for `needreload verify-wire`.
@@ -209,6 +225,14 @@ pub(crate) struct VerifyWireArgs {
     /// Optional SNI hostname sent inside TLS `ClientHello`.
     #[arg(long)]
     pub sni: Option<String>,
+
+    /// Optional client certificate PEM/DER chain for mTLS authentication (`requires --client-key`).
+    #[arg(long, requires = "client_key", value_name = "PATH")]
+    pub client_cert: Option<PathBuf>,
+
+    /// Optional client private key PEM/DER path for mTLS authentication (`requires --client-cert`).
+    #[arg(long, requires = "client_cert", value_name = "PATH")]
+    pub client_key: Option<PathBuf>,
 
     /// Wire framing protocol (`auto` infers `5432 -> postgres`, `25/587 -> smtp`).
     #[arg(long, value_enum, default_value_t = CliWireProtocol::Auto)]
@@ -322,6 +346,7 @@ pub(crate) fn parse_wire_arg(raw: &str) -> Result<WireTargetSpec, String> {
         sni: None,
         expected_cert_path: cert_part,
         protocol: WireProtocol::Auto,
+        client_auth: None,
     })
 }
 

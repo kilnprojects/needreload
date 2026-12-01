@@ -1,0 +1,15 @@
+# syntax=docker/dockerfile:1
+FROM rust:1.99-alpine AS builder
+RUN apk add --no-cache musl-dev
+WORKDIR /src
+COPY Cargo.toml Cargo.lock clippy.toml deny.toml ./
+COPY crates ./crates
+RUN cargo build --release --locked --bin needreload \
+    && strip target/release/needreload
+
+FROM gcr.io/distroless/static-debian12:nonroot
+COPY --from=builder /src/target/release/needreload /usr/local/bin/needreload
+EXPOSE 9108
+USER 65532:65532
+ENTRYPOINT ["/usr/local/bin/needreload"]
+CMD ["serve", "--listen", "0.0.0.0:9108", "--proc-root", "/host/proc"]

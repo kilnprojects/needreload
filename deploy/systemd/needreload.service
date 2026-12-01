@@ -1,0 +1,24 @@
+[Unit]
+Description=needreload — Cryptographic Runtime Drift & Certificate Telemetry Exporter
+Documentation=https://github.com/kilnprojects/needreload
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/needreload serve --listen 127.0.0.1:9108 --interval-secs 30
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5s
+
+# Minimal capabilities required to inspect cross-UID /proc/<pid>/{fd,environ} and net sockets.
+AmbientCapabilities=CAP_DAC_READ_SEARCH CAP_SYS_PTRACE CAP_NET_RAW
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_SYS_PTRACE CAP_NET_RAW
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+MemoryMax=64M
+
+[Install]
+WantedBy=multi-user.target

@@ -80,6 +80,10 @@ pub struct ScanConfig {
     pub check_truststore_anchors: bool,
     /// Maximum SAN-derived SNI virtual-host probes expanded per listening socket (`0` disables).
     pub max_sni_probes_per_listener: usize,
+    /// Explicit kubeconfig or Kubernetes Secret/Webhook YAML paths to audit directly.
+    pub kube_paths: Vec<PathBuf>,
+    /// Auto-discover standard `/etc/kubernetes/*.conf` and `~/.kube/config` on native hosts.
+    pub audit_kubeconfigs: bool,
 }
 
 impl Default for ScanConfig {
@@ -109,6 +113,8 @@ impl Default for ScanConfig {
             keystore_passwords: Vec::new(),
             check_truststore_anchors: true,
             max_sni_probes_per_listener: 8,
+            kube_paths: Vec::new(),
+            audit_kubeconfigs: true,
         }
     }
 }

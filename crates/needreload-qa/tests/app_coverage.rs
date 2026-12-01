@@ -685,3 +685,239 @@ async fn spawn_sni_mock(dir: &Path, hostname: &str) -> TestResult<SniMockHandle>
     });
     Ok((disk_cert_path, addr, task))
 }
+
+#[tokio::test]
+async fn audits_kubeconfig_cabundle_yaml_and_exports_per_cert_openmetrics() -> TestResult {
+    let tmp = TempDir::new()?;
+    let now = SystemTime::now();
+    let day = Duration::from_hours(24);
+    let cert_p = tmp.path().join("kube.crt");
+    let key_p = tmp.path().join("kube.key");
+    let start = now.checked_sub(day.saturating_mul(25)).ok_or("time")?;
+    let end = now.checked_add(day.saturating_mul(2)).ok_or("time")?;
+    write_cert_with_window(&cert_p, &key_p, start, end, None)?;
+
+    let kube_file = tmp.path().join("admin.conf");
+    let yaml = format!(
+        "apiVersion: v1\nkind: Config\nclusters:\n- name: prod\n  cluster:\n    certificate-authority: {}\nusers:\n- name: broken\n  user:\n    client-certificate-data: @@@invalid@@@\n",
+        cert_p.display()
+    );
+    fs::write(&kube_file, yaml)?;
+
+    let cfg = ScanConfig {
+        proc_root: tmp.path().join("no_proc"),
+        systemd_dirs: Vec::new(),
+        cron_roots: Vec::new(),
+        ssh_dirs: Vec::new(),
+        kube_paths: vec![kube_file],
+        audit_kubeconfigs: false,
+        probe_local_listeners: false,
+        include_dormant_jobs: false,
+        check_truststore_anchors: false,
+        ..ScanConfig::default()
+    };
+    let report = run_scan(&cfg, "kube-node").await?;
+    ensure(
+        report
+            .findings
+            .iter()
+            .any(|f| f.rule_id.as_ref() == "NR015"),
+        "expected NR015 for expiring kubeconfig cert",
+    )?;
+    ensure(
+        report
+            .findings
+            .iter()
+            .any(|f| f.rule_id.as_ref() == "NR024"),
+        "expected NR024 for corrupt embedded base64 in kubeconfig",
+    )?;
+    ensure(
+        !report.observed_certs.is_empty(),
+        "expected observed_certs populated for kubeconfig cert",
+    )?;
+
+    let prom = needreload_app::render_openmetrics(&report)?;
+    ensure(
+        prom.contains("needreload_cert_not_after_timestamp_seconds{")
+            && prom.contains("needreload_cert_expires_in_seconds{")
+            && prom.contains("needreload_build_info{"),
+        "OpenMetrics output missing per-cert telemetry gauges",
+    )?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn resolves_dns_wire_target_and_detects_cdp_revocation() -> TestResult {
+    let (resolved, sni) = needreload_tls::resolve_wire_target("localhost:443").await?;
+    ensure(
+        resolved.port() == 443 && sni.as_deref() == Some("localhost"),
+        "DNS target should resolve port 443 and infer SNI",
+    )?;
+
+    let (tls_addr, crl_task, tls_task) = spawn_cdp_and_tls_mock().await?;
+    let report = Box::pin(needreload_app::run_verify_wire_checked(
+        &needreload_app::WireTargetSpec {
+            addr: tls_addr,
+            sni: Some(String::from("localhost")),
+            expected_cert_path: None,
+            protocol: WireProtocol::RawTls,
+            client_auth: None,
+        },
+        "cdp-host",
+        Duration::from_secs(3),
+        true,
+    ))
+    .await?;
+
+    crl_task.abort();
+    tls_task.abort();
+
+    ensure(
+        report
+            .findings
+            .iter()
+            .any(|f| f.rule_id.as_ref() == "NR018" && f.summary.contains("REVOKED")),
+        "expected CRITICAL NR018 revoked finding from live CDP check",
+    )?;
+    ensure(
+        !report.observed_crls.is_empty(),
+        "expected observed_crls recorded from live CDP verification",
+    )?;
+    Ok(())
+}
+
+type CdpMockBundle = (
+    std::net::SocketAddr,
+    tokio::task::JoinHandle<()>,
+    tokio::task::JoinHandle<()>,
+);
+
+async fn spawn_cdp_and_tls_mock() -> TestResult<CdpMockBundle> {
+    use tokio::{
+        io::{AsyncReadExt as _, AsyncWriteExt as _},
+        net::TcpListener,
+    };
+
+    let crl_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let crl_addr = crl_listener.local_addr()?;
+    let crl_url = format!("http://{crl_addr}/ca.crl");
+
+    let ca_key = KeyPair::generate()?;
+    let ca_params = CertificateParams::new(vec![String::from("CDP Test CA")])?;
+    let ca_cert = ca_params.self_signed(&ca_key)?;
+
+    let mut leaf_params = CertificateParams::new(vec![String::from("localhost")])?;
+    leaf_params.serial_number = Some(rcgen::SerialNumber::from(0x42_u64));
+    leaf_params
+        .custom_extensions
+        .push(rcgen::CustomExtension::from_oid_content(
+            &[2, 5, 29, 31],
+            der_cdp_extension_single_uri(&crl_url),
+        ));
+    let leaf_key = KeyPair::generate()?;
+    let issuer = rcgen::Issuer::from_params(&ca_params, &ca_key);
+    let leaf_cert = leaf_params.signed_by(&leaf_key, &issuer)?;
+
+    let der_crl = minimal_crl_with_revoked_serial(0x42);
+    let crl_task = tokio::spawn(async move {
+        if let Ok((mut s, _)) = crl_listener.accept().await {
+            let mut req = [0_u8; 512];
+            drop(s.read(&mut req).await);
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                der_crl.len()
+            );
+            drop(s.write_all(hdr.as_bytes()).await);
+            drop(s.write_all(&der_crl).await);
+        }
+    });
+
+    let provider = rustls::crypto::ring::default_provider();
+    let srv_key = rustls::pki_types::PrivateKeyDer::try_from(leaf_key.serialize_der())
+        .map_err(ToString::to_string)?;
+    let srv_cfg = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(provider))
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![leaf_cert.der().clone(), ca_cert.der().clone()],
+            srv_key,
+        )?;
+    let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(srv_cfg));
+    let tls_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let tls_addr = tls_listener.local_addr()?;
+    let tls_task = tokio::spawn(async move {
+        if let Ok((stream, _)) = tls_listener.accept().await {
+            drop(acceptor.accept(stream).await);
+        }
+    });
+    Ok((tls_addr, crl_task, tls_task))
+}
+
+fn der_tlv(tag: u8, inner: &[u8]) -> Vec<u8> {
+    let mut out = vec![tag];
+    out.push(u8::try_from(inner.len()).unwrap_or(0));
+    out.extend_from_slice(inner);
+    out
+}
+
+fn der_cdp_extension_single_uri(uri: &str) -> Vec<u8> {
+    let gen_name = der_tlv(0x86, uri.as_bytes());
+    let full_names = der_tlv(0xa0, &gen_name);
+    let dp_name = der_tlv(0xa0, &full_names);
+    let dp = der_tlv(0x30, &dp_name);
+    der_tlv(0x30, &dp)
+}
+
+fn minimal_crl_with_revoked_serial(serial_byte: u8) -> Vec<u8> {
+    let oid_rsa_sha256 = [
+        0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b, 0x05, 0x00,
+    ];
+    let sig_alg = der_tlv(0x30, &oid_rsa_sha256);
+    let atv = der_tlv(
+        0x30,
+        &[0x06, 0x03, 0x55, 0x04, 0x03, 0x0c, 0x02, b'c', b'a'],
+    );
+    let issuer = der_tlv(0x30, &der_tlv(0x31, &atv));
+    let this_t = der_tlv(0x18, b"20260101000000Z");
+    let next_t = der_tlv(0x18, b"20300101000000Z");
+    let rev_entry = der_tlv(
+        0x30,
+        &[
+            0x02,
+            0x01,
+            serial_byte,
+            0x18,
+            0x0f,
+            b'2',
+            b'0',
+            b'2',
+            b'6',
+            b'0',
+            b'6',
+            b'0',
+            b'1',
+            b'0',
+            b'0',
+            b'0',
+            b'0',
+            b'0',
+            b'0',
+            b'Z',
+        ],
+    );
+    let rev_seq = der_tlv(0x30, &rev_entry);
+
+    let mut tbs_inner = Vec::new();
+    tbs_inner.extend_from_slice(&sig_alg);
+    tbs_inner.extend_from_slice(&issuer);
+    tbs_inner.extend_from_slice(&this_t);
+    tbs_inner.extend_from_slice(&next_t);
+    tbs_inner.extend_from_slice(&rev_seq);
+    let tbs = der_tlv(0x30, &tbs_inner);
+
+    let mut crl_inner = Vec::new();
+    crl_inner.extend_from_slice(&tbs);
+    crl_inner.extend_from_slice(&sig_alg);
+    crl_inner.extend_from_slice(&[0x03, 0x02, 0x00, 0x01]);
+    der_tlv(0x30, &crl_inner)
+}

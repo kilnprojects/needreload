@@ -27,9 +27,10 @@ use clap::Parser as _;
 use mimalloc::MiMalloc;
 use needreload_app::{
     PreflightConfig, RevokeCheckConfig, ScanConfig, ServeConfig, WireTargetSpec, run_doctor,
-    run_preflight, run_revoke_check, run_scan, run_server, run_verify_wire,
+    run_preflight, run_revoke_check, run_scan, run_server, run_verify_wire_checked,
 };
 use needreload_domain::{ExpiryPolicy, RawInput, SecretNeedle, VerifiedDigest};
+use needreload_tls::resolve_wire_target;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
@@ -86,7 +87,7 @@ async fn dispatch(command: Commands) -> CliResult<u8> {
     let host = resolve_hostname();
 
     match command {
-        Commands::Scan(args) => exec_scan(args, &host).await,
+        Commands::Scan(args) => exec_scan(*args, &host).await,
         Commands::VerifyWire(args) => Box::pin(exec_verify_wire(args, &host)).await,
         Commands::Preflight(args) => exec_preflight(args, &host),
         Commands::RevokeCheck(args) => exec_revoke_check(args, &host),
@@ -105,9 +106,10 @@ async fn exec_scan(args: ScanArgs, host: &str) -> CliResult<u8> {
 
 async fn exec_verify_wire(args: VerifyWireArgs, host: &str) -> CliResult<u8> {
     let format = args.format;
+    let check_cdp = args.check_cdp;
     let timeout = Duration::from_millis(args.timeout_ms);
-    let target = build_verify_wire_target(args);
-    let report = run_verify_wire(&target, host, timeout).await?;
+    let target = Box::pin(build_verify_wire_target(args)).await?;
+    let report = Box::pin(run_verify_wire_checked(&target, host, timeout, check_cdp)).await?;
     emit_scan_report(&report, format)?;
     Ok(report.recommended_exit_code())
 }
@@ -142,7 +144,8 @@ fn exec_doctor(args: &DoctorArgs) -> CliResult<u8> {
     Ok(0)
 }
 
-fn build_verify_wire_target(args: VerifyWireArgs) -> WireTargetSpec {
+async fn build_verify_wire_target(args: VerifyWireArgs) -> CliResult<WireTargetSpec> {
+    let (addr, inferred_sni) = Box::pin(resolve_wire_target(&args.target)).await?;
     let client_auth = match (args.client_cert, args.client_key) {
         (Some(cert_path), Some(key_path)) => Some(needreload_tls::ClientAuthSpec {
             cert_path,
@@ -150,13 +153,13 @@ fn build_verify_wire_target(args: VerifyWireArgs) -> WireTargetSpec {
         }),
         _ => None,
     };
-    WireTargetSpec {
-        addr: args.addr,
-        sni: args.sni,
+    Ok(WireTargetSpec {
+        addr,
+        sni: args.sni.or(inferred_sni),
         expected_cert_path: args.cert,
         protocol: args.proto.into(),
         client_auth,
-    }
+    })
 }
 
 fn build_preflight_config(args: PreflightArgs) -> PreflightConfig {
@@ -235,6 +238,8 @@ fn build_scan_config(args: ScanArgs) -> CliResult<ScanConfig> {
         keystore_passwords,
         check_truststore_anchors: !args.no_truststore,
         max_sni_probes_per_listener: args.max_sni_probes,
+        kube_paths: args.kubeconfigs,
+        audit_kubeconfigs: !args.no_kubeconfig,
         ..ScanConfig::default()
     })
 }
@@ -333,6 +338,8 @@ mod tests {
             keystore_pass_files: Vec::new(),
             no_truststore: false,
             max_sni_probes: 8,
+            kubeconfigs: Vec::new(),
+            no_kubeconfig: true,
         };
         let cfg = build_scan_config(args)?;
         if cfg.probe_timeout != Duration::from_millis(900)
@@ -382,7 +389,7 @@ mod tests {
             return Err("doctor dispatch failed".into());
         }
 
-        let scan_code = Box::pin(dispatch(Commands::Scan(ScanArgs {
+        let scan_code = Box::pin(dispatch(Commands::Scan(Box::new(ScanArgs {
             format: OutputFormat::Table,
             proc_root: proc_root.clone(),
             host_prefix: PathBuf::from("/nonexistent_needreload_host"),
@@ -401,7 +408,9 @@ mod tests {
             keystore_pass_files: Vec::new(),
             no_truststore: true,
             max_sni_probes: 0,
-        })))
+            kubeconfigs: Vec::new(),
+            no_kubeconfig: true,
+        }))))
         .await?;
         if scan_code != 0 {
             return Err("empty scan dispatch should exit 0".into());
@@ -425,16 +434,18 @@ mod tests {
     #[tokio::test]
     async fn config_builders_and_error_dispatches_work_without_panicking() -> CliResult<()> {
         let proc_root = PathBuf::from("/nonexistent_needreload_test_proc");
-        let target = build_verify_wire_target(VerifyWireArgs {
-            addr: "127.0.0.1:5432".parse()?,
+        let target = Box::pin(build_verify_wire_target(VerifyWireArgs {
+            target: String::from("127.0.0.1:5432"),
             cert: Some(PathBuf::from("/etc/ssl/srv.pem")),
             sni: Some(String::from("db.internal")),
             client_cert: None,
             client_key: None,
+            check_cdp: false,
             proto: cli::CliWireProtocol::Postgres,
             timeout_ms: 500,
             format: OutputFormat::Json,
-        });
+        }))
+        .await?;
         if target.expected_cert_path.is_none() {
             return Err("expected cert_path on VerifyWireTargetSpec".into());
         }
@@ -461,11 +472,12 @@ mod tests {
         }
 
         if Box::pin(dispatch(Commands::VerifyWire(VerifyWireArgs {
-            addr: "127.0.0.1:1".parse()?,
+            target: String::from("127.0.0.1:1"),
             cert: None,
             sni: None,
             client_cert: None,
             client_key: None,
+            check_cdp: false,
             proto: cli::CliWireProtocol::Tls,
             timeout_ms: 50,
             format: OutputFormat::Json,

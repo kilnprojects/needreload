@@ -1,0 +1,18 @@
+apiVersion: v2
+name: needreload
+description: Zero-blindspot Rust DaemonSet auditing runtime TLS reload drift, subPath inode pinning, keystores, kubeconfigs, and X.509 certificate expiry telemetry.
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+keywords:
+  - tls
+  - x509
+  - certificates
+  - needreload
+  - prometheus
+home: https://github.com/kilnprojects/needreload
+sources:
+  - https://github.com/kilnprojects/needreload
+maintainers:
+  - name: KilnProjects
+    email: kilnprojects@proton.me

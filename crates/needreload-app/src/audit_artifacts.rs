@@ -15,7 +15,7 @@ use needreload_domain::{
 use needreload_linux::ticks_to_unix_secs;
 use needreload_tls::{inspect_crl_file, inspect_session_ticket_key_file, inspect_ssh_cert_file};
 
-use crate::config::ScanConfig;
+use crate::{config::ScanConfig, telemetry::TelemetryCollector};
 
 const BOOT_MTIME_GRACE_SECS: i64 = 5;
 
@@ -28,10 +28,12 @@ pub(crate) struct ProcBootArtifact {
     pub detail: &'static str,
 }
 
-/// Audits X.509 Certificate Revocation Lists (`*.crl`) for expiration (`NR018`).
+/// Audits X.509 Certificate Revocation Lists (`*.crl`) for expiration (`NR018`) and records
+/// CRL freshness telemetry.
 pub(crate) fn audit_crl_files(
     crl_paths: &BTreeSet<PathBuf>,
     now_unix: i64,
+    telemetry: &mut TelemetryCollector,
     findings: &mut Vec<Finding>,
 ) {
     for path in crl_paths {
@@ -39,6 +41,7 @@ pub(crate) fn audit_crl_files(
             continue;
         };
         let path_str = path.display().to_string();
+        telemetry.record_crl(&path_str, &crl, now_unix);
         if let Some(next_update) = crl.next_update_unix {
             let delta = next_update.saturating_sub(now_unix);
             if delta <= 0 {
@@ -606,7 +609,8 @@ mod tests {
             ssh_dirs: vec![tmp.0.clone()],
             ..ScanConfig::default()
         };
-        audit_crl_files(&crl_set, 1_800_000_000, &mut findings);
+        let mut telemetry = TelemetryCollector::default();
+        audit_crl_files(&crl_set, 1_800_000_000, &mut telemetry, &mut findings);
         let watched = audit_ssh_certificates(&cfg, &BTreeSet::new(), 1_800_000_000, &mut findings);
         if watched.is_empty()
             || !findings.iter().any(|f| f.rule_id.as_ref() == "NR018")

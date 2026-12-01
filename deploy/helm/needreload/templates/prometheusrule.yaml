@@ -1,0 +1,56 @@
+{{- if .Values.prometheusRules.enabled }}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ include "needreload.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "needreload.labels" . | nindent 4 }}
+    {{- with .Values.prometheusRules.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  groups:
+    - name: needreload.rules
+      rules:
+        - alert: NeedReloadCriticalRuntimeDrift
+          expr: sum by (instance) (needreload_findings_by_severity{severity="CRITICAL"}) > 0
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Critical TLS/secret reload drift detected by needreload"
+            description: "Host {{ `{{ $labels.instance }}` }} has active CRITICAL findings (deleted FD, wire != disk mismatch, SPKI mismatch, expired cert/CRL, or active revoked secret)."
+        - alert: NeedReloadExporterDown
+          expr: up{job=~".*needreload.*"} == 0 or needreload_up == 0
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: "needreload exporter down"
+            description: "needreload DaemonSet exporter on {{ `{{ $labels.instance }}` }} stopped reporting."
+        - alert: NeedReloadCertificateRenewalWarning
+          expr: needreload_cert_expires_in_seconds < ({{ .Values.prometheusRules.certWarnDays }} * 86400) and needreload_cert_expires_in_seconds > 0
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Certificate {{ `{{ $labels.target }}` }} nearing expiry"
+            description: "Certificate ({{ `{{ $labels.source_kind }}` }}) subject={{ `{{ $labels.subject }}` }} expires in under {{ .Values.prometheusRules.certWarnDays }} days."
+        - alert: NeedReloadCertificateExpirationCritical
+          expr: needreload_cert_expires_in_seconds < ({{ .Values.prometheusRules.certCritDays }} * 86400)
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Certificate {{ `{{ $labels.target }}` }} critical expiration or expired"
+            description: "Certificate ({{ `{{ $labels.source_kind }}` }}) subject={{ `{{ $labels.subject }}` }} has less than {{ .Values.prometheusRules.certCritDays }} days left or is already expired."
+        - alert: NeedReloadCrlStale
+          expr: needreload_crl_stale > 0
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: "X.509 CRL {{ `{{ $labels.path }}` }} is stale (past nextUpdate)"
+            description: "Stale CRL issuer={{ `{{ $labels.issuer }}` }} will fail mTLS/client certificate validation."
+{{- end }}

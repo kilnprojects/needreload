@@ -90,9 +90,23 @@ pub fn render_openmetrics(report: &ScanReport) -> AppResult<String> {
     fmt_line(&mut out, format_args!("# TYPE needreload_up gauge"))?;
     fmt_line(&mut out, format_args!("needreload_up 1"))?;
 
+    fmt_line(
+        &mut out,
+        format_args!("# HELP needreload_build_info Build version metadata for needreload."),
+    )?;
+    fmt_line(&mut out, format_args!("# TYPE needreload_build_info gauge"))?;
+    fmt_line(
+        &mut out,
+        format_args!(
+            "needreload_build_info{{version=\"{}\"}} 1",
+            env!("CARGO_PKG_VERSION")
+        ),
+    )?;
+
     append_severity_metrics(&mut out, report)?;
     append_rule_metrics(&mut out, report)?;
     append_scan_stat_metrics(&mut out, report)?;
+    append_cert_and_crl_metrics(&mut out, report)?;
 
     Ok(out)
 }
@@ -197,7 +211,203 @@ fn append_scan_stat_metrics(out: &mut String, report: &ScanReport) -> AppResult<
             report.stats.files_dedup_hits
         ),
     )?;
+    append_single_gauge(
+        out,
+        "needreload_fds_inspected",
+        "Total Linux process file descriptors inspected.",
+        report.stats.fds_inspected,
+    )?;
+    append_single_gauge(
+        out,
+        "needreload_wire_probes_run",
+        "Total active wire TLS/STARTTLS probes executed.",
+        report.stats.wire_probes_run,
+    )?;
+    append_single_gauge(
+        out,
+        "needreload_wire_probes_failed",
+        "Total wire TLS/STARTTLS probes failed or timed out.",
+        report.stats.wire_probes_failed,
+    )?;
     Ok(())
+}
+
+fn append_single_gauge(out: &mut String, name: &str, help: &str, val: u64) -> AppResult<()> {
+    fmt_line(out, format_args!("# HELP {name} {help}"))?;
+    fmt_line(out, format_args!("# TYPE {name} gauge"))?;
+    fmt_line(out, format_args!("{name} {val}"))
+}
+
+fn append_cert_and_crl_metrics(out: &mut String, report: &ScanReport) -> AppResult<()> {
+    if !report.observed_certs.is_empty() {
+        append_cert_series(out, &report.observed_certs)?;
+    }
+    if !report.observed_crls.is_empty() {
+        append_crl_series(out, &report.observed_crls)?;
+    }
+    Ok(())
+}
+
+fn append_cert_series(
+    out: &mut String,
+    certs: &[needreload_domain::ObservedCertTelemetry],
+) -> AppResult<()> {
+    let headers = [
+        (
+            "needreload_cert_not_after_timestamp_seconds",
+            "UNIX timestamp of observed certificate NotAfter.",
+        ),
+        (
+            "needreload_cert_not_before_timestamp_seconds",
+            "UNIX timestamp of observed certificate NotBefore.",
+        ),
+        (
+            "needreload_cert_expires_in_seconds",
+            "Seconds remaining until observed certificate NotAfter (negative when expired).",
+        ),
+        (
+            "needreload_cert_expired",
+            "1 if observed certificate is expired (remaining_secs <= 0), 0 otherwise.",
+        ),
+    ];
+    for (idx, (metric, help)) in headers.iter().enumerate() {
+        fmt_line(out, format_args!("# HELP {metric} {help}"))?;
+        fmt_line(out, format_args!("# TYPE {metric} gauge"))?;
+        for c in certs {
+            let labels = format_cert_labels(c);
+            let value = match idx {
+                0 => c.not_after_unix,
+                1 => c.not_before_unix,
+                2 => c.remaining_secs,
+                _ => i64::from(c.remaining_secs <= 0),
+            };
+            fmt_line(out, format_args!("{metric}{{{labels}}} {value}"))?;
+        }
+    }
+    Ok(())
+}
+
+fn append_crl_series(
+    out: &mut String,
+    crls: &[needreload_domain::ObservedCrlTelemetry],
+) -> AppResult<()> {
+    fmt_line(
+        out,
+        format_args!(
+            "# HELP needreload_crl_this_update_timestamp_seconds UNIX timestamp of CRL thisUpdate."
+        ),
+    )?;
+    fmt_line(
+        out,
+        format_args!("# TYPE needreload_crl_this_update_timestamp_seconds gauge"),
+    )?;
+    for crl in crls {
+        let labels = format_crl_labels(crl);
+        fmt_line(
+            out,
+            format_args!(
+                "needreload_crl_this_update_timestamp_seconds{{{labels}}} {}",
+                crl.this_update_unix
+            ),
+        )?;
+    }
+
+    let with_next: Vec<&needreload_domain::ObservedCrlTelemetry> = crls
+        .iter()
+        .filter(|c| c.next_update_unix.is_some())
+        .collect();
+    if !with_next.is_empty() {
+        append_crl_horizon_series(out, &with_next)?;
+    }
+
+    fmt_line(
+        out,
+        format_args!("# HELP needreload_crl_revoked_entries Number of entries in observed CRL."),
+    )?;
+    fmt_line(
+        out,
+        format_args!("# TYPE needreload_crl_revoked_entries gauge"),
+    )?;
+    for crl in crls {
+        let labels = format_crl_labels(crl);
+        fmt_line(
+            out,
+            format_args!(
+                "needreload_crl_revoked_entries{{{labels}}} {}",
+                crl.revoked_count
+            ),
+        )?;
+    }
+    Ok(())
+}
+
+fn append_crl_horizon_series(
+    out: &mut String,
+    crls: &[&needreload_domain::ObservedCrlTelemetry],
+) -> AppResult<()> {
+    let specs = [
+        (
+            "needreload_crl_next_update_timestamp_seconds",
+            "UNIX timestamp of CRL nextUpdate.",
+        ),
+        (
+            "needreload_crl_stale_in_seconds",
+            "Seconds until CRL nextUpdate (negative once stale).",
+        ),
+        (
+            "needreload_crl_stale",
+            "1 if CRL has passed nextUpdate, 0 otherwise.",
+        ),
+    ];
+    for (idx, (metric, help)) in specs.iter().enumerate() {
+        fmt_line(out, format_args!("# HELP {metric} {help}"))?;
+        fmt_line(out, format_args!("# TYPE {metric} gauge"))?;
+        for crl in crls {
+            let labels = format_crl_labels(crl);
+            let next_upd = crl.next_update_unix.unwrap_or(0);
+            let stale_in = crl.stale_in_secs.unwrap_or(0);
+            let val = match idx {
+                0 => next_upd,
+                1 => stale_in,
+                _ => i64::from(stale_in <= 0),
+            };
+            fmt_line(out, format_args!("{metric}{{{labels}}} {val}"))?;
+        }
+    }
+    Ok(())
+}
+
+fn format_cert_labels(c: &needreload_domain::ObservedCertTelemetry) -> String {
+    format!(
+        "source_kind=\"{}\",target=\"{}\",subject=\"{}\",issuer=\"{}\",serial=\"{}\"",
+        prom_escape(&c.source_kind),
+        prom_escape(&c.target),
+        prom_escape(&c.subject),
+        prom_escape(&c.issuer),
+        prom_escape(&c.serial_hex),
+    )
+}
+
+fn format_crl_labels(crl: &needreload_domain::ObservedCrlTelemetry) -> String {
+    format!(
+        "path=\"{}\",issuer=\"{}\"",
+        prom_escape(&crl.path),
+        prom_escape(&crl.issuer),
+    )
+}
+
+fn prom_escape(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => {},
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 #[inline]
@@ -220,6 +430,7 @@ fn extract_artifact_uri(finding: &needreload_domain::Finding) -> &str {
         | FindingKind::SshCertificateAlert { path, .. }
         | FindingKind::DiskArtifactMutatedAfterBoot { path, .. }
         | FindingKind::ProjectedTokenOrLeaseAlert { path, .. }
+        | FindingKind::KubeEmbeddedCertAlert { path, .. }
         | FindingKind::TruststoreAnchorDesync {
             anchor_path: path, ..
         } => path.as_str(),
@@ -289,6 +500,9 @@ fn rule_description(rule_id: &str) -> &'static str {
         },
         "NR023" => {
             "Mounted JWT or Kubernetes projected ServiceAccount token is expired or nearing hard expiry"
+        },
+        "NR024" => {
+            "Kubeconfig or Kubernetes Secret/Webhook caBundle embedded certificate is corrupt or unreadable"
         },
         _ => "needreload finding",
     }

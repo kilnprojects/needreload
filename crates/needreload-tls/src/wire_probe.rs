@@ -108,12 +108,54 @@ pub struct WireProbeOutcome {
     pub alpn: Option<String>,
     /// Extracted X.509 leaf identity from the live TLS handshake.
     pub cert: CertIdentity,
+    /// Raw DER bytes of the presented leaf certificate (used for opt-in CDP/CRL verification).
+    pub leaf_der: Vec<u8>,
     /// Earliest expiring intermediate CA certificate inside the wire chain (`2 <= len <= 16`).
     pub earliest_intermediate: Option<ChainMemberExpiry>,
     /// True if server presented a non-self-signed leaf with chain length 1.
     pub incomplete_chain: bool,
     /// Parsed metadata from any OCSP response stapled by the server, if present.
     pub ocsp_staple: Option<OcspStapleInfo>,
+}
+
+/// Resolves an explicit `IP:PORT` or `HOST:PORT` string into a concrete [`SocketAddr`] and an
+/// inferred SNI hostname when the input used a DNS name rather than a literal IP.
+///
+/// # Errors
+/// Returns [`TlsInspectError::WireProbeFailed`] if syntax or DNS resolution fails cleanly.
+pub async fn resolve_wire_target(
+    raw_target: &str,
+) -> TlsInspectResult<(SocketAddr, Option<String>)> {
+    let trimmed = raw_target.trim();
+    if let Ok(sock) = trimmed.parse::<SocketAddr>() {
+        return Ok((sock, None));
+    }
+    let (host, port_str) =
+        trimmed
+            .rsplit_once(':')
+            .ok_or_else(|| TlsInspectError::WireProbeFailed {
+                endpoint: Box::from(trimmed),
+                detail: Box::from("expected <IP:PORT> or <HOST:PORT>"),
+            })?;
+    let host_clean = host.trim_matches(['[', ']']);
+    let port: u16 = port_str
+        .parse()
+        .map_err(|err| TlsInspectError::WireProbeFailed {
+            endpoint: Box::from(trimmed),
+            detail: format!("invalid TCP port '{port_str}': {err}").into_boxed_str(),
+        })?;
+    let addr = tokio::net::lookup_host((host_clean, port))
+        .await
+        .map_err(|err| TlsInspectError::WireProbeFailed {
+            endpoint: Box::from(trimmed),
+            detail: format!("DNS lookup failed: {err}").into_boxed_str(),
+        })?
+        .next()
+        .ok_or_else(|| TlsInspectError::WireProbeFailed {
+            endpoint: Box::from(trimmed),
+            detail: Box::from("DNS lookup returned zero socket addresses"),
+        })?;
+    Ok((addr, Some(String::from(host_clean))))
 }
 
 /// Read-only passive verifier capturing the server's presented certificate chain without trusting
@@ -345,6 +387,7 @@ async fn perform_tls_capture(
             })?;
 
     let (cert, incomplete_chain) = identity_from_der_chain(&chain, endpoint_label)?;
+    let leaf_der = chain.first().map_or_else(Vec::new, |c| c.as_ref().to_vec());
     let earliest_intermediate = chain_intermediates_earliest_expiry(&chain);
     let ocsp_staple = parse_ocsp_staple_info(&ocsp_raw);
     Ok(WireProbeOutcome {
@@ -352,6 +395,7 @@ async fn perform_tls_capture(
         protocol: resolved_proto,
         alpn,
         cert,
+        leaf_der,
         earliest_intermediate,
         incomplete_chain,
         ocsp_staple,

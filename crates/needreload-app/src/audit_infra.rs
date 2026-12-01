@@ -23,7 +23,9 @@ use needreload_tls::{
     inspect_keystore_file, inspect_traefik_acme_json,
 };
 
-use crate::{config::ScanConfig, preflight::expiry_to_finding_fields};
+use crate::{
+    config::ScanConfig, preflight::expiry_to_finding_fields, telemetry::TelemetryCollector,
+};
 
 const TRUSTSTORE_ANCHOR_GRACE_SECS: i64 = 2;
 const BOOT_MTIME_GRACE_SECS: i64 = 5;
@@ -99,6 +101,7 @@ pub(crate) fn audit_keystore_files(
     cfg: &ScanConfig,
     now_unix: i64,
     san_identities: &mut HashMap<String, (PathBuf, CertIdentity)>,
+    telemetry: &mut TelemetryCollector,
     findings: &mut Vec<Finding>,
 ) {
     for path in keystore_paths {
@@ -137,6 +140,8 @@ pub(crate) fn audit_keystore_files(
             now_unix,
         };
         for entry in &summary.entries {
+            let label = format!("{}#{}", sctx.path_str, entry.alias);
+            telemetry.record_cert("keystore", &label, &entry.leaf, sctx.now_unix);
             audit_single_keystore_entry(&sctx, entry, san_identities, findings);
         }
     }
@@ -211,6 +216,7 @@ pub(crate) fn audit_acme_json_files(
     cfg: &ScanConfig,
     now_unix: i64,
     san_identities: &mut SanIdentityMap,
+    telemetry: &mut TelemetryCollector,
     findings: &mut Vec<Finding>,
 ) {
     for path in acme_paths {
@@ -244,6 +250,8 @@ pub(crate) fn audit_acme_json_files(
             now_unix,
         };
         for entry in &summary.entries {
+            let label = format!("{}:{}:{}", sctx.path_str, entry.resolver, entry.domain);
+            telemetry.record_cert("acme_json", &label, &entry.leaf, sctx.now_unix);
             audit_single_acme_entry(&sctx, entry, san_identities, findings);
         }
     }

@@ -16,10 +16,15 @@ pub mod exporter;
 pub mod preflight;
 pub mod revoke;
 pub mod server;
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "internal crate module: rustc unreachable_pub requires pub(crate) while clippy flags redundant_pub_crate"
+)]
+pub(crate) mod telemetry;
 
 pub use config::{PreflightConfig, ScanConfig, ServeConfig, ServiceMode, WireTargetSpec};
 pub use doctor::{CapabilityFlags, DoctorReport, NamespaceScope, run_doctor};
-pub use engine::{run_scan, run_verify_wire};
+pub use engine::{run_scan, run_verify_wire, run_verify_wire_checked};
 pub use error::{AppError, AppResult};
 pub use exporter::{render_openmetrics, render_sarif_json};
 pub use preflight::run_preflight;

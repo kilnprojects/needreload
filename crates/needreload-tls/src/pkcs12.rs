@@ -570,7 +570,9 @@ mod tests {
     fn parses_ber_indefinite_and_pbes1_pkcs12_kdf_and_openssl_legacy()
     -> Result<(), Box<dyn core::error::Error>> {
         // Construct BER constructed indefinite OCTET STRING (`0x24 0x80` [ `0x04 0x02 "ab"` ] `0x00 0x00`)
-        let ber_indef = [0x24_u8, 0x80, 0x04, 0x02, b'a', b'b', 0x04, 0x01, b'c', 0x00, 0x00];
+        let ber_indef = [
+            0x24_u8, 0x80, 0x04, 0x02, b'a', b'b', 0x04, 0x01, b'c', 0x00, 0x00,
+        ];
         let tlv = parse_ber_tlv(&ber_indef, 0).ok_or("failed BER indefinite")?;
         let flat = flatten_octet_string_raw(tlv, 0).ok_or("failed flatten BER")?;
         if flat != b"abc" {
@@ -580,8 +582,20 @@ mod tests {
         // Exercise PBES1 PKCS#12 KDF (`id=1` key, `id=2` iv) directly
         let mut key = [0_u8; 24];
         let mut iv = [0_u8; 8];
-        pkcs12_kdf_sha1(1, "changeit", b"\x01\x02\x03\x04\x05\x06\x07\x08", 2048, &mut key);
-        pkcs12_kdf_sha1(2, "changeit", b"\x01\x02\x03\x04\x05\x06\x07\x08", 2048, &mut iv);
+        pkcs12_kdf_sha1(
+            1,
+            "changeit",
+            b"\x01\x02\x03\x04\x05\x06\x07\x08",
+            2048,
+            &mut key,
+        );
+        pkcs12_kdf_sha1(
+            2,
+            "changeit",
+            b"\x01\x02\x03\x04\x05\x06\x07\x08",
+            2048,
+            &mut iv,
+        );
         if key == [0_u8; 24] || iv == [0_u8; 8] {
             return Err("pkcs12 kdf returned all-zero key/iv".into());
         }
@@ -596,7 +610,12 @@ mod tests {
         std::fs::write(&key_p, pair.signing_key.serialize_pem())?;
         let st128 = std::process::Command::new("openssl")
             .args([
-                "pkcs12", "-export", "-certpbe", "AES-128-CBC", "-keypbe", "AES-192-CBC",
+                "pkcs12",
+                "-export",
+                "-certpbe",
+                "AES-128-CBC",
+                "-keypbe",
+                "AES-192-CBC",
                 "-in",
             ])
             .arg(&cert_p)
@@ -618,7 +637,9 @@ mod tests {
         // Test PBES1 SHA-1 / 3DES AlgorithmIdentifier parser directly
         let mut pbes1_alg = vec![0x06, 0x0a];
         pbes1_alg.extend_from_slice(OID_PBES1_SHA_3DES);
-        pbes1_alg.extend_from_slice(&[0x30, 0x0b, 0x04, 0x04, 1, 2, 3, 4, 0x02, 0x03, 0x00, 0x08, 0x00]);
+        pbes1_alg.extend_from_slice(&[
+            0x30, 0x0b, 0x04, 0x04, 1, 2, 3, 4, 0x02, 0x03, 0x00, 0x08, 0x00,
+        ]);
         let scheme = parse_encryption_scheme(&pbes1_alg).ok_or("expected valid PBES1 scheme")?;
         if !scheme.is_pbes1 || scheme.iters != 2048 || scheme.cipher != CbcCipher::TripleDes {
             return Err("unexpected parsed PBES1 fields".into());

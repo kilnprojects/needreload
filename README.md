@@ -10,7 +10,7 @@ Tools like `certbot`, `cert-manager`, HashiCorp Vault Agent, and External Secret
 
 With CA/Browser Forum **SC-081v3** cutting max TLS certificate lifetimes (`398d -> 200d -> 100d -> 47d`), disk-only exporters turn green while production drops dead weeks later.
 
-### 23 Production Failure Traps Eliminated (`NR001..NR023`)
+### 24 Production Failure Traps Eliminated (`NR001..NR024`)
 
 | Rule | Class | What `needreload` Catches | Exact Remediation |
 | :--- | :--- | :--- | :--- |
@@ -31,18 +31,20 @@ With CA/Browser Forum **SC-081v3** cutting max TLS certificate lifetimes (`398d 
 | **NR015** | SC-081v3 Leaf & Intermediate Lifecycle | Expired, not-yet-valid, or past remaining days/lifetime budget across **leaf and intermediate CAs** (`2..=16` chain certs on disk, wire, `JKS`/`PKCS#12`, `acme.json`) | Renew leaf or intermediate CA bundle |
 | **NR016** | Stale OCSP Stapling | Live TLS socket staples an expired, soon-expiring, revoked, or >7d stale OCSP response | Refresh OCSP cache / reload TLS daemon |
 | **NR017** | Session Ticket Key (`STEK`) Drift | Over-permissive (`0644`), malformed RFC 5077 size, or stale unrotated session ticket key | Restrict `0600` & rotate `ticket.key` |
-| **NR018** | Expired CRL / mTLS Truststore | Expired or soon-expiring X.509 `.crl` locking out all mTLS clients in Nginx/Envoy/Postgres | Refresh CRL & reload daemon |
+| **NR018** | Expired / Revoked CRL & CDP | Expired/soon-expiring on-disk `.crl` OR revoked/stale live HTTP CRL Distribution Point (`verify-wire --check-cdp`) | Refresh CRL / replace revoked cert & reload |
 | **NR019** | OpenSSH Host/CA Cert Expiry | Expired or expiring `*-cert.pub` host/user certificates (`Vault SSH`, `step-ca`, Teleport) | Re-sign cert & `systemctl reload sshd` |
 | **NR020** | Read-and-Close Post-Boot Drift | Daemon (`Go`, `Caddy`, `Vault`, `sshd`, `Postgres`, `Kafka`, `Traefik`) closed cert/keystore/`acme.json`/CRL FD at boot before file mutated on disk | Reload or restart stale daemon |
 | **NR021** | Truststore Anchor Desync | Uncompiled `/usr/local/share/ca-certificates/*.crt` or `/etc/pki/ca-trust/source/anchors/*` newer than system bundle, OR post-boot drift in `SSL_CERT_FILE` / `NODE_EXTRA_CA_CERTS` / `REQUESTS_CA_BUNDLE` / `-Djavax.net.ssl.trustStore=` | Run `update-ca-certificates` / restart process |
 | **NR022** | Orphaned Socket / `SO_REUSEPORT` Conflict | Disjoint listener masters hold distinct socket inodes on the exact same `ip:port` (`systemd` FD sharing and worker siblings automatically excluded) | Terminate orphaned listener PID |
 | **NR023** | Projected Token / JWT Lease Expiry | Expired or `< 5m`-to-expiry Kubernetes projected `ServiceAccount` token or mounted `.jwt` file | Refresh token projection & restart process |
+| **NR024** | Kubeconfig / K8s YAML Cert Drift | Corrupted/unreadable/expiring `certificate-authority-data`, `client-certificate-data`, `caBundle`, or Secret `tls.crt` across kubeconfigs & Webhook YAMLs | Repair or rotate kubeconfig / Secret CA bundle |
 
 ## Supported Formats & Coverage
 
-- **Certificates & Bundles**: PEM, DER, HAProxy/Stunnel combined `CERTIFICATE + PRIVATE KEY` `.pem`, full chains (`leaf` + `earliest_intermediate` across `2..=16` certs), OCSP stapling, `.crl`, TLS `ticket.key`, OpenSSH `*-cert.pub`.
-- **Keystores & ACME Stores**: Java `JKS` (`0xFEEDFEED`) / `JCEKS` (`0xCECECECE`), RFC 7292 `PKCS#12` (`.p12`/`.pfx` plaintext + PBES2/PBES1 with `--keystore-pass` / `--keystore-pass-file`), Traefik `acme.json`.
-- **Wire Protocols & mTLS**: `HTTPS`/`gRPC (h2)`, PostgreSQL `SSLRequest`, MySQL `CLIENT_SSL`, SMTP/IMAP/LDAP `STARTTLS`, Redis/Valkey, `etcd`, Kafka, MQTT, AMQPS, multi-SNI virtual-host expansion (`--max-sni-probes`), and mutual TLS probes (`--client-cert` + `--client-key`).
+- **Certificates & Bundles**: PEM, DER, HAProxy/Stunnel combined `CERTIFICATE + PRIVATE KEY` `.pem`, full chains (`leaf` + `earliest_intermediate` across `2..=16` certs), OCSP stapling, `.crl` (disk & live HTTP `--check-cdp`), TLS `ticket.key`, OpenSSH `*-cert.pub`.
+- **Keystores, ACME & Kubernetes Artifacts**: Java `JKS` (`0xFEEDFEED`) / `JCEKS` (`0xCECECECE`), RFC 7292 `PKCS#12` (`.p12`/`.pfx` plaintext + PBES2/PBES1 with `--keystore-pass` / `--keystore-pass-file`), Traefik `acme.json`, `kubeconfig` (`/etc/kubernetes/*.conf`, `~/.kube/config`, `$KUBECONFIG`, `--kubeconfig`), and Kubernetes `Secret`/`Webhook` `caBundle` YAML manifests.
+- **Wire Protocols & mTLS**: `HTTPS`/`gRPC (h2)`, PostgreSQL `SSLRequest`, MySQL `CLIENT_SSL`, SMTP/IMAP/LDAP `STARTTLS`, Redis/Valkey, `etcd`, Kafka, MQTT, AMQPS, direct `HOST:PORT` DNS resolution + multi-SNI virtual-host expansion (`--max-sni-probes`), and mutual TLS probes (`--client-cert` + `--client-key`).
+- **Prometheus / Grafana / SARIF Observability**: Per-certificate (`needreload_cert_not_after_timestamp_seconds`, `needreload_cert_expires_in_seconds`, `needreload_cert_expired`) and per-CRL (`needreload_crl_next_update_timestamp_seconds`, `needreload_crl_stale`) gauges alongside drift rules, SARIF v2.1.0, and turnkey `deploy/` Helm chart, Grafana dashboard, `PrometheusRule`, `Containerfile`, and `systemd` unit.
 
 ## Quickstart
 
@@ -50,9 +52,10 @@ With CA/Browser Forum **SC-081v3** cutting max TLS certificate lifetimes (`398d 
 # Full node/container audit (human table, JSON, SARIF, or Prometheus OpenMetrics)
 needreload scan
 needreload scan --format sarif > needreload.sarif
-needreload scan --keystore-pass-file /run/secrets/p12-pass --cert /etc/kafka/server.p12
+needreload scan --keystore-pass-file /run/secrets/p12-pass --cert /etc/kafka/server.p12 --kubeconfig /etc/kubernetes/admin.conf
 
-# Compare live TLS/PostgreSQL/Redis/SMTP/mTLS endpoint against disk certificate
+# Compare live TLS/PostgreSQL/Redis/SMTP/mTLS endpoint (DNS or IP) + opt-in HTTP CRL CDP check
+needreload verify-wire api.internal:443 --check-cdp
 needreload verify-wire 127.0.0.1:5432 --proto postgres --cert /etc/postgresql/17/main/server.crt
 needreload verify-wire 127.0.0.1:8443 --sni api.internal --client-cert /etc/ssl/client.crt --client-key /etc/ssl/client.key
 

@@ -113,7 +113,7 @@ impl From<CliServiceMode> for ServiceMode {
 pub(crate) enum Commands {
     /// Full host/container audit across `/proc` FDs, `mountinfo` `subPath` bind mounts, `systemd`
     /// `EnvironmentFile`s, dormant cron jobs, and Disk-vs-Wire live TLS listeners.
-    Scan(ScanArgs),
+    Scan(Box<ScanArgs>),
 
     /// Compare the live certificate presented on a network port against an on-disk PEM/DER file.
     VerifyWire(VerifyWireArgs),
@@ -210,19 +210,28 @@ pub(crate) struct ScanArgs {
     /// Maximum SAN-derived SNI virtual-host probes expanded per TLS listener (`0` disables).
     #[arg(long, default_value_t = 8)]
     pub max_sni_probes: usize,
+
+    /// Explicit kubeconfig or Kubernetes Secret/Webhook YAML files to audit (`NR015`, `NR024`).
+    #[arg(long = "kubeconfig", value_name = "PATH")]
+    pub kubeconfigs: Vec<PathBuf>,
+
+    /// Disable automatic discovery of `/etc/kubernetes/*.conf` and `~/.kube/config`.
+    #[arg(long, default_value_t = false)]
+    pub no_kubeconfig: bool,
 }
 
 /// Arguments for `needreload verify-wire`.
 #[derive(Debug, Parser)]
 pub(crate) struct VerifyWireArgs {
-    /// Target socket (`127.0.0.1:443`, `[::1]:5432`, etc.).
-    pub addr: SocketAddr,
+    /// Target socket (`127.0.0.1:443`, `[::1]:5432`) or DNS endpoint (`example.com:443`).
+    #[arg(value_name = "HOST_OR_ADDR")]
+    pub target: String,
 
     /// Optional expected on-disk certificate PEM/DER path for direct comparison.
     #[arg(long)]
     pub cert: Option<PathBuf>,
 
-    /// Optional SNI hostname sent inside TLS `ClientHello`.
+    /// Optional SNI hostname sent inside TLS `ClientHello` (auto-inferred from hostname targets).
     #[arg(long)]
     pub sni: Option<String>,
 
@@ -233,6 +242,10 @@ pub(crate) struct VerifyWireArgs {
     /// Optional client private key PEM/DER path for mTLS authentication (`requires --client-cert`).
     #[arg(long, requires = "client_cert", value_name = "PATH")]
     pub client_key: Option<PathBuf>,
+
+    /// Opt-in live HTTP CRL Distribution Point (`CDP`) revocation check (`NR018`).
+    #[arg(long, default_value_t = false)]
+    pub check_cdp: bool,
 
     /// Wire framing protocol (`auto` infers `5432 -> postgres`, `25/587 -> smtp`).
     #[arg(long, value_enum, default_value_t = CliWireProtocol::Auto)]
@@ -334,16 +347,28 @@ pub(crate) struct DoctorArgs {
 /// # Errors
 /// Returns descriptive string error if the socket address fails to parse.
 pub(crate) fn parse_wire_arg(raw: &str) -> Result<WireTargetSpec, String> {
+    use std::net::ToSocketAddrs as _;
+
     let (addr_part, cert_part) = match raw.split_once('=') {
         Some((a, c)) => (a.trim(), Some(PathBuf::from(c.trim()))),
         None => (raw.trim(), None),
     };
-    let addr: SocketAddr = addr_part
-        .parse()
-        .map_err(|err| format!("invalid wire target socket '{addr_part}': {err}"))?;
+    let (addr, inferred_sni) = if let Ok(sock) = addr_part.parse::<SocketAddr>() {
+        (sock, None)
+    } else {
+        let host_only = addr_part
+            .rsplit_once(':')
+            .map(|(h, _)| h.trim_matches(['[', ']']).to_owned());
+        let resolved = addr_part
+            .to_socket_addrs()
+            .map_err(|err| format!("invalid wire target '{addr_part}': {err}"))?
+            .next()
+            .ok_or_else(|| format!("DNS lookup returned zero addresses for '{addr_part}'"))?;
+        (resolved, host_only)
+    };
     Ok(WireTargetSpec {
         addr,
-        sni: None,
+        sni: inferred_sni,
         expected_cert_path: cert_part,
         protocol: WireProtocol::Auto,
         client_auth: None,

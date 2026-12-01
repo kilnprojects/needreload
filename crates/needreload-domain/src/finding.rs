@@ -359,6 +359,15 @@ pub enum FindingKind {
         /// Alert marker (`token_expired`, `token_expiring_soon`, `token_not_yet_valid`).
         detail: String,
     },
+    /// Kubeconfig or Kubernetes YAML `Secret`/`ConfigMap`/`caBundle` embedded cert failure (`NR024`).
+    KubeEmbeddedCertAlert {
+        /// Kubeconfig or Kubernetes manifest file path.
+        path: String,
+        /// Embedded field path (`cluster/prod`, `webhook/validating`, `tls.crt`, etc.).
+        field_key: String,
+        /// Failure marker (`bad_base64`, `bad_pem`, `missing_referenced_file`).
+        detail: String,
+    },
 }
 
 /// Returns `true` when two live process contexts belong to the same master/worker supervision tree,
@@ -408,6 +417,46 @@ pub struct ReportSummary {
     pub info: usize,
 }
 
+/// Non-secret observed X.509 certificate metadata exposed via JSON and Prometheus `/metrics`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObservedCertTelemetry {
+    /// Source category (`disk_pem`, `keystore`, `acme_json`, `kubeconfig`, `kube_yaml`, `wire`).
+    pub source_kind: String,
+    /// Artifact path, `path#alias`, `path:resolver:domain`, or socket endpoint.
+    pub target: String,
+    /// Distinguished subject summary.
+    pub subject: String,
+    /// Distinguished issuer summary.
+    pub issuer: String,
+    /// Lowercase hex X.509 serial number.
+    pub serial_hex: String,
+    /// Lowercase hex SHA-256 of leaf DER bytes.
+    pub sha256_der_hex: String,
+    /// Certificate `NotBefore` UNIX timestamp seconds.
+    pub not_before_unix: i64,
+    /// Certificate `NotAfter` UNIX timestamp seconds.
+    pub not_after_unix: i64,
+    /// Signed seconds until `NotAfter` (negative when expired).
+    pub remaining_secs: i64,
+}
+
+/// Non-secret observed X.509 CRL metadata exposed via JSON and Prometheus `/metrics`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObservedCrlTelemetry {
+    /// File path or CRL Distribution Point URL.
+    pub path: String,
+    /// CRL issuer summary.
+    pub issuer: String,
+    /// `thisUpdate` UNIX timestamp seconds.
+    pub this_update_unix: i64,
+    /// Optional `nextUpdate` UNIX timestamp seconds.
+    pub next_update_unix: Option<i64>,
+    /// Seconds until `nextUpdate` (negative when stale).
+    pub stale_in_secs: Option<i64>,
+    /// Total revoked entries present in the CRL.
+    pub revoked_count: usize,
+}
+
 /// Canonical scan result shared between CLI formatters, Prometheus/HTTP server, and future UI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScanReport {
@@ -423,6 +472,12 @@ pub struct ScanReport {
     pub summary: ReportSummary,
     /// Findings sorted deterministically (`Critical` -> `Info`).
     pub findings: Vec<Finding>,
+    /// Observed X.509 certificate metadata for Grafana/Prometheus per-cert time-series.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub observed_certs: Vec<ObservedCertTelemetry>,
+    /// Observed X.509 CRL freshness metadata for Grafana/Prometheus `crl_*` time-series.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub observed_crls: Vec<ObservedCrlTelemetry>,
 }
 
 impl ScanReport {
@@ -468,7 +523,21 @@ impl ScanReport {
             stats,
             summary,
             findings,
+            observed_certs: Vec::new(),
+            observed_crls: Vec::new(),
         }
+    }
+
+    /// Attaches deduplicated certificate and CRL observability series for OpenMetrics/UI export.
+    #[must_use]
+    pub fn with_telemetry(
+        mut self,
+        observed_certs: Vec<ObservedCertTelemetry>,
+        observed_crls: Vec<ObservedCrlTelemetry>,
+    ) -> Self {
+        self.observed_certs = observed_certs;
+        self.observed_crls = observed_crls;
+        self
     }
 
     /// Returns exit code `2` when reload/restart/revocation block is required, else `0`.

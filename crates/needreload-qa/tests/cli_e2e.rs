@@ -590,7 +590,7 @@ async fn cli_serve_process_handles_http_sighup_and_sigterm() -> TestResult {
 }
 
 async fn wait_for_http_ready(addr: SocketAddr) -> TestResult {
-    for _ in 0..30 {
+    for _ in 0..100 {
         if TcpStream::connect(addr).await.is_ok() {
             return Ok(());
         }

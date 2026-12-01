@@ -24,7 +24,8 @@ use needreload_linux::{
     scan_systemd_unit_specs_for, summarize_process_sockets,
 };
 use needreload_tls::{
-    DiskCertCache, WireProtocol, inspect_private_key_file, probe_endpoint_with_auth,
+    DiskCertCache, WireProtocol, check_leaf_cdp_revocation, inspect_private_key_file,
+    is_kube_artifact_path, probe_endpoint_with_auth,
 };
 use tokio::{sync::Semaphore, task::JoinSet};
 
@@ -42,6 +43,10 @@ use crate::{
     config::{ScanConfig, WireTargetSpec},
     error::AppResult,
     preflight::expiry_to_finding_fields,
+    telemetry::{
+        TelemetryCollector, append_cdp_revocation_findings, audit_kube_files,
+        collect_standard_kube_paths,
+    },
 };
 
 const WORKER_DRIFT_TICKS_THRESHOLD: u64 = 100;
@@ -90,7 +95,7 @@ pub async fn run_scan(cfg: &ScanConfig, host: &str) -> AppResult<ScanReport> {
         cfg.max_sni_probes_per_listener,
     );
 
-    let (wire_findings, verified_wire_paths) = run_wire_probes(
+    let (wire_findings, verified_wire_paths, wire_certs) = run_wire_probes(
         acc.wire_candidates,
         cfg,
         &cache,
@@ -102,6 +107,10 @@ pub async fn run_scan(cfg: &ScanConfig, host: &str) -> AppResult<ScanReport> {
         &metrics,
     )
     .await;
+    for (endpoint_label, wire_cert) in wire_certs {
+        acc.telemetry
+            .record_cert("wire", &endpoint_label, &wire_cert, now_unix);
+    }
     acc.findings.extend(wire_findings);
     audit_post_boot_disk_drift(
         &BootDriftContext {
@@ -124,6 +133,7 @@ pub async fn run_scan(cfg: &ScanConfig, host: &str) -> AppResult<ScanReport> {
         .findings_emitted
         .add(u64::try_from(acc.findings.len()).unwrap_or(u64::MAX));
     let elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let (observed_certs, observed_crls) = acc.telemetry.finish();
 
     Ok(ScanReport::build(
         String::from(host),
@@ -131,7 +141,8 @@ pub async fn run_scan(cfg: &ScanConfig, host: &str) -> AppResult<ScanReport> {
         elapsed_ms,
         metrics.snapshot(),
         acc.findings,
-    ))
+    )
+    .with_telemetry(observed_certs, observed_crls))
 }
 
 async fn audit_host_and_proc_artifacts(
@@ -144,7 +155,8 @@ async fn audit_host_and_proc_artifacts(
 ) -> (HashMap<String, PathBuf>, Vec<PathBuf>) {
     audit_observed_systemd_units(cfg, acc);
     collect_extra_artifact_paths(&cfg.extra_cert_paths, acc);
-    let san_to_disk = audit_cert_files(
+    collect_standard_kube_paths(cfg, &mut acc.kube_paths);
+    let (san_to_disk, disk_certs) = audit_cert_files(
         &acc.cert_paths,
         cache,
         cfg,
@@ -153,6 +165,10 @@ async fn audit_host_and_proc_artifacts(
         &mut acc.findings,
     )
     .await;
+    for (path_str, leaf) in disk_certs {
+        acc.telemetry
+            .record_cert("disk_pem", &path_str, &leaf, now_unix);
+    }
     audit_key_files(
         &acc.key_paths,
         &acc.non_root_key_holders,
@@ -164,6 +180,7 @@ async fn audit_host_and_proc_artifacts(
         cfg,
         now_unix,
         &mut acc.san_identities,
+        &mut acc.telemetry,
         &mut acc.findings,
     );
     audit_acme_json_files(
@@ -171,6 +188,15 @@ async fn audit_host_and_proc_artifacts(
         cfg,
         now_unix,
         &mut acc.san_identities,
+        &mut acc.telemetry,
+        &mut acc.findings,
+    );
+    audit_kube_files(
+        &acc.kube_paths,
+        cfg,
+        now_unix,
+        &mut acc.san_identities,
+        &mut acc.telemetry,
         &mut acc.findings,
     );
     audit_jwt_token_files(&acc.jwt_paths, now_unix, &mut acc.findings);
@@ -181,7 +207,12 @@ async fn audit_host_and_proc_artifacts(
         &mut acc.findings,
     );
     audit_socket_listener_conflicts(&acc.listening_holders, &mut acc.findings);
-    audit_crl_files(&acc.crl_paths, now_unix, &mut acc.findings);
+    audit_crl_files(
+        &acc.crl_paths,
+        now_unix,
+        &mut acc.telemetry,
+        &mut acc.findings,
+    );
     audit_ticket_key_files(
         &acc.ticket_paths,
         cfg.ticket_key_max_age_secs,
@@ -207,10 +238,25 @@ pub async fn run_verify_wire(
     host: &str,
     timeout: Duration,
 ) -> AppResult<ScanReport> {
+    Box::pin(run_verify_wire_checked(target, host, timeout, false)).await
+}
+
+/// Executes a targeted Disk-vs-Wire comparison with optional live HTTP CRL CDP revocation checks
+/// (`--check-cdp`) and attaches OpenMetrics observability series.
+///
+/// # Errors
+/// Returns [`crate::AppError`] if the wire probe or disk certificate parsing fails.
+pub async fn run_verify_wire_checked(
+    target: &WireTargetSpec,
+    host: &str,
+    timeout: Duration,
+    check_cdp: bool,
+) -> AppResult<ScanReport> {
     let start = std::time::Instant::now();
     let metrics = ScanMetrics::new();
     let now_unix = Timestamp::now().as_second();
     let cache = DiskCertCache::new();
+    let mut telemetry = TelemetryCollector::default();
 
     metrics.wire_probes_run.increment();
     let wire = match probe_endpoint_with_auth(
@@ -229,10 +275,14 @@ pub async fn run_verify_wire(
         },
     };
 
+    let endpoint_label = wire.endpoint.to_string();
+    telemetry.record_cert("wire", &endpoint_label, &wire.cert, now_unix);
+
     let mut findings = Vec::new();
     if let Some(cert_path) = &target.expected_cert_path {
         let disk = cache.load_or_parse(cert_path, &metrics).await?;
         let path_str = cert_path.display().to_string();
+        telemetry.record_cert("disk_pem", &path_str, &disk.leaf, now_unix);
         if wire.cert.sha256_der_hex != disk.leaf.sha256_der_hex {
             findings.push(build_wire_mismatch_finding(
                 &wire, &disk.leaf, &path_str, None,
@@ -249,7 +299,7 @@ pub async fn run_verify_wire(
                 wire.endpoint
             ),
             details: FindingKind::IncompleteCertChain {
-                target: wire.endpoint.to_string(),
+                target: endpoint_label.clone(),
                 chain_len: wire.cert.chain_len,
             },
             process: None,
@@ -264,14 +314,27 @@ pub async fn run_verify_wire(
     let policy = needreload_domain::ExpiryPolicy::default();
     append_wire_expiry_and_ocsp_findings(&wire, policy, now_unix, None, &mut findings);
 
+    if check_cdp && !wire.leaf_der.is_empty() {
+        let cdp_outcomes = Box::pin(check_leaf_cdp_revocation(&wire.leaf_der, timeout)).await;
+        append_cdp_revocation_findings(
+            &endpoint_label,
+            &cdp_outcomes,
+            now_unix,
+            &mut telemetry,
+            &mut findings,
+        );
+    }
+
     let elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let (observed_certs, observed_crls) = telemetry.finish();
     Ok(ScanReport::build(
         String::from(host),
         now_unix,
         elapsed_ms,
         metrics.snapshot(),
         findings,
-    ))
+    )
+    .with_telemetry(observed_certs, observed_crls))
 }
 
 fn build_socket_inode_index(proc_root: &Path) -> HashMap<u64, TcpSocketEntry> {
@@ -304,6 +367,7 @@ struct ProcScanAccumulator {
     key_paths: BTreeSet<PathBuf>,
     keystore_paths: BTreeSet<PathBuf>,
     acme_paths: BTreeSet<PathBuf>,
+    kube_paths: BTreeSet<PathBuf>,
     jwt_paths: BTreeSet<PathBuf>,
     wire_candidates: Vec<CandidateWireCheck>,
     pid_uids: HashMap<u32, u32>,
@@ -321,6 +385,7 @@ struct ProcScanAccumulator {
     seen_wire_addrs: HashSet<SocketAddr>,
     listening_holders: ListenerHoldersMap,
     san_identities: SanIdentityMap,
+    telemetry: TelemetryCollector,
 }
 
 fn scan_proc_tree(
@@ -890,24 +955,47 @@ fn inspect_pid_deleted_mmaps(
 }
 
 fn collect_extra_artifact_paths(paths: &[PathBuf], acc: &mut ProcScanAccumulator) {
-    for path in paths {
-        if path.is_file() {
-            route_extra_file(path, acc);
-        } else if path.is_dir()
-            && let Ok(entries) = fs::read_dir(path)
+    const MAX_EXTRA_DIR_DEPTH: usize = 6;
+    const MAX_EXTRA_DIRS: usize = 2048;
+
+    let mut visited_dirs: HashSet<(u64, u64)> = HashSet::new();
+    let mut stack: Vec<(PathBuf, usize)> = paths.iter().map(|p| (p.clone(), 0)).collect();
+
+    while let Some((cur, depth)) = stack.pop() {
+        if cur.is_file() {
+            route_extra_file(&cur, acc);
+            continue;
+        }
+        if !cur.is_dir() || depth >= MAX_EXTRA_DIR_DEPTH || visited_dirs.len() >= MAX_EXTRA_DIRS {
+            continue;
+        }
+        if let Ok(meta) = fs::metadata(&cur)
+            && !visited_dirs.insert((meta.dev(), meta.ino()))
         {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                let s = p.to_string_lossy();
-                if p.is_file()
-                    && !is_system_ca_bundle_path(&s)
-                    && (is_cert_extension(&s)
-                        || is_keystore_extension(&s)
-                        || is_acme_json_path(&s)
-                        || is_jwt_token_path(&s))
-                {
-                    route_extra_file(&p, acc);
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                if !entry.file_type().is_ok_and(|ft| ft.is_symlink()) {
+                    stack.push((p, depth.saturating_add(1)));
                 }
+                continue;
+            }
+            let s = p.to_string_lossy();
+            if p.is_file()
+                && !is_system_ca_bundle_path(&s)
+                && (is_cert_extension(&s)
+                    || is_keystore_extension(&s)
+                    || is_acme_json_path(&s)
+                    || is_jwt_token_path(&s)
+                    || is_crl_path(&s)
+                    || is_kube_artifact_path(&p))
+            {
+                route_extra_file(&p, acc);
             }
         }
     }
@@ -919,6 +1007,8 @@ fn route_extra_file(path: &Path, acc: &mut ProcScanAccumulator) {
         acc.keystore_paths.insert(path.to_path_buf());
     } else if is_acme_json_path(&s) {
         acc.acme_paths.insert(path.to_path_buf());
+    } else if is_kube_artifact_path(path) {
+        acc.kube_paths.insert(path.to_path_buf());
     } else if is_jwt_token_path(&s) {
         acc.jwt_paths.insert(path.to_path_buf());
     } else if is_crl_path(&s) {
@@ -939,17 +1029,19 @@ async fn audit_cert_files(
     now_unix: i64,
     metrics: &ScanMetrics,
     findings: &mut Vec<Finding>,
-) -> HashMap<String, PathBuf> {
+) -> (HashMap<String, PathBuf>, Vec<(String, CertIdentity)>) {
     let mut san_to_disk: HashMap<String, PathBuf> = HashMap::new();
+    let mut observed: Vec<(String, CertIdentity)> = Vec::new();
     for path in cert_paths {
         let Ok(bundle) = cache.load_or_parse(path, metrics).await else {
             continue;
         };
+        let path_str = path.display().to_string();
+        observed.push((path_str.clone(), bundle.leaf.clone()));
         for san in &bundle.leaf.sans {
             let lower = san.to_ascii_lowercase();
             let _ = san_to_disk.entry(lower).or_insert_with(|| path.clone());
         }
-        let path_str = path.display().to_string();
 
         if bundle.incomplete_chain {
             findings.push(Finding {
@@ -1003,7 +1095,7 @@ async fn audit_cert_files(
         );
         audit_embedded_bundle_key(&path_str, &bundle, findings);
     }
-    san_to_disk
+    (san_to_disk, observed)
 }
 
 fn audit_embedded_bundle_key(
@@ -1280,7 +1372,7 @@ async fn run_wire_probes(
     san_lookup: Arc<WireSanLookup>,
     now_unix: i64,
     metrics: &Arc<ScanMetrics>,
-) -> (Vec<Finding>, HashSet<PathBuf>) {
+) -> (Vec<Finding>, HashSet<PathBuf>, Vec<(String, CertIdentity)>) {
     let conc = cfg.max_concurrency.max(1);
     let sem = Arc::new(Semaphore::new(conc));
     let mut set = JoinSet::new();
@@ -1300,7 +1392,7 @@ async fn run_wire_probes(
 
         set.spawn(async move {
             let Ok(_permit) = permit_sem.acquire_owned().await else {
-                return (Vec::new(), None);
+                return (Vec::new(), None, None);
             };
             probe_single_candidate(item, &ctx).await
         });
@@ -1308,15 +1400,19 @@ async fn run_wire_probes(
 
     let mut collected = Vec::new();
     let mut verified_paths = HashSet::new();
+    let mut wire_certs = Vec::new();
     while let Some(res) = set.join_next().await {
-        if let Ok((mut part, verified)) = res {
+        if let Ok((mut part, verified, captured)) = res {
             collected.append(&mut part);
             if let Some(vp) = verified {
                 verified_paths.insert(vp);
             }
+            if let Some(wc) = captured {
+                wire_certs.push(wc);
+            }
         }
     }
-    (collected, verified_paths)
+    (collected, verified_paths, wire_certs)
 }
 
 struct WireProbeTaskCtx {
@@ -1332,7 +1428,11 @@ struct WireProbeTaskCtx {
 async fn probe_single_candidate(
     item: CandidateWireCheck,
     ctx: &WireProbeTaskCtx,
-) -> (Vec<Finding>, Option<PathBuf>) {
+) -> (
+    Vec<Finding>,
+    Option<PathBuf>,
+    Option<(String, CertIdentity)>,
+) {
     ctx.metrics.wire_probes_run.increment();
     let wire = match probe_endpoint_with_auth(
         item.target.addr,
@@ -1369,16 +1469,18 @@ async fn probe_single_candidate(
                         },
                     }],
                     None,
+                    None,
                 );
             }
-            return (Vec::new(), None);
+            return (Vec::new(), None, None);
         },
     };
 
     let mut out = Vec::new();
     let verified_path = compare_wire_against_disk_sources(&wire, &item, ctx, &mut out).await;
     append_wire_expiry_and_ocsp_findings(&wire, ctx.policy, ctx.now_unix, item.process, &mut out);
-    (out, verified_path)
+    let ep = wire.endpoint.to_string();
+    (out, verified_path, Some((ep, wire.cert)))
 }
 
 async fn compare_wire_against_disk_sources(
@@ -1917,7 +2019,10 @@ mod tests {
         let ep: SocketAddr = "127.0.0.1:443"
             .parse()
             .unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], 443)));
-        let sock = needreload_linux::ListeningSocket { addr: ep, inode: 42 };
+        let sock = needreload_linux::ListeningSocket {
+            addr: ep,
+            inode: 42,
+        };
         let ctx = sample_ctx(10, 1, 0, 0);
         let cert_p = PathBuf::from("/etc/haproxy/site.pem");
         queue_pid_wire_candidates(core::slice::from_ref(&sock), Some(&cert_p), &ctx, &mut acc);

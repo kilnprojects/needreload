@@ -1,0 +1,77 @@
+{{- if .Values.daemonSet.enabled }}
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: {{ include "needreload.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "needreload.labels" . | nindent 4 }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "needreload.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "needreload.selectorLabels" . | nindent 8 }}
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: {{ .Values.service.port | quote }}
+    spec:
+      serviceAccountName: {{ include "needreload.fullname" . }}
+      hostPID: {{ .Values.daemonSet.hostPID }}
+      hostNetwork: {{ .Values.daemonSet.hostNetwork }}
+      containers:
+        - name: needreload
+          image: "{{ .Values.image.repository }}:{{ default .Chart.AppVersion .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - serve
+            - --listen
+            - "0.0.0.0:{{ .Values.service.port }}"
+            - --interval-secs
+            - {{ .Values.daemonSet.intervalSecs | quote }}
+            - --proc-root
+            - /host/proc
+            {{- range .Values.daemonSet.extraArgs }}
+            - {{ . | quote }}
+            {{- end }}
+          ports:
+            - name: metrics
+              containerPort: {{ .Values.service.port }}
+              protocol: TCP
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            periodSeconds: 30
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            periodSeconds: 10
+          resources:
+            {{- toYaml .Values.daemonSet.resources | nindent 12 }}
+          securityContext:
+            {{- toYaml .Values.daemonSet.securityContext | nindent 12 }}
+          volumeMounts:
+            - name: host-proc
+              mountPath: /host/proc
+              readOnly: true
+            - name: host-etc-kubernetes
+              mountPath: /etc/kubernetes
+              readOnly: true
+            - name: host-etc-ssl
+              mountPath: /etc/ssl
+              readOnly: true
+      volumes:
+        - name: host-proc
+          hostPath:
+            path: /proc
+        - name: host-etc-kubernetes
+          hostPath:
+            path: /etc/kubernetes
+        - name: host-etc-ssl
+          hostPath:
+            path: /etc/ssl
+{{- end }}

@@ -116,7 +116,7 @@ impl fmt::Debug for SecretMaterialGuard {
     }
 }
 
-/// Validated 32-byte SHA-256 secret digest preserving zero-knowledge matching.
+/// Validated 32-byte SHA-256 secret digest for digest-only constant-time matching.
 #[derive(Clone, PartialEq, Eq)]
 pub struct DigestNeedle {
     digest: [u8; 32],

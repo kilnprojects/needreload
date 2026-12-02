@@ -22,6 +22,8 @@ pub enum ServiceMode {
     Envoy,
     /// Apache Kafka / JVM (`JKS`/`PKCS12` key/chain completeness checks).
     Kafka,
+    /// HAProxy (requires full-chain leaf+key bundle compatibility & strict key permissions).
+    Haproxy,
 }
 
 /// Explicit socket + optional disk cert expectation configured by operator.
@@ -35,7 +37,8 @@ pub struct WireTargetSpec {
     pub expected_cert_path: Option<PathBuf>,
     /// Wire negotiation protocol.
     pub protocol: WireProtocol,
-    /// Optional mTLS client certificate + key for authenticating against client-auth-gated listeners.
+    /// Optional mTLS client certificate + key for authenticating against client-auth-gated
+    /// listeners.
     pub client_auth: Option<ClientAuthSpec>,
 }
 
@@ -155,4 +158,13 @@ pub struct ServeConfig {
     pub interval: Duration,
     /// Underlying scan settings.
     pub scan: ScanConfig,
+}
+
+/// Optional policy and trust controls for `needreload verify-wire`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct VerifyWireOptions {
+    /// SC-081v3 expiry policy applied to leaf and intermediate certificates.
+    pub expiry_policy: ExpiryPolicy,
+    /// When `true`, additionally verify the presented chain against the host OS CA trust bundle.
+    pub system_trust: bool,
 }

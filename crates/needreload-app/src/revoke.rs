@@ -1,4 +1,4 @@
-//! Zero-Knowledge `safe-to-revoke` gate checking live processes, `systemd` `EnvironmentFile`s,
+//! Digest-only `safe-to-revoke` gate checking live processes, `systemd` `EnvironmentFile`s,
 //! explicit config paths, and dormant scheduled `cron`/timer jobs before API key revocation.
 
 use std::{
@@ -34,7 +34,7 @@ pub struct RevokeCheckConfig {
     pub cron_roots: Vec<PathBuf>,
     /// Additional config files or directories to scan directly.
     pub scan_paths: Vec<PathBuf>,
-    /// Validated zero-knowledge or zeroizing secret matcher.
+    /// Validated SHA-256 digest or zeroizing secret matcher.
     pub needle: SecretNeedle<VerifiedDigest>,
 }
 

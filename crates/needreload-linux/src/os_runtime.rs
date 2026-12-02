@@ -81,6 +81,16 @@ pub fn extract_file_meta(meta: &fs::Metadata) -> FileMetaFields {
     }
 }
 
+/// Converts [`FileMetaFields`] modification timestamp to signed UNIX milliseconds cleanly.
+#[must_use]
+pub const fn file_mtime_millis(fields: &FileMetaFields) -> i64 {
+    let sub_ms = fields.mtime_nsec.div_euclid(1_000_000);
+    fields
+        .mtime_secs
+        .saturating_mul(1_000)
+        .saturating_add(sub_ms)
+}
+
 /// Process, open credential/cert file, deleted-FD, and listening-socket snapshot discovered via
 /// native macOS (`lsof`) or Windows (`netstat` + `tasklist`) adapters when `/proc` does not exist.
 #[derive(Debug, Clone, PartialEq, Eq)]

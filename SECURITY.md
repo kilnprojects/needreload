@@ -6,9 +6,9 @@
 
 - **`#![forbid(unsafe_code)]`** across all workspace crates (`domain`, `linux`, `tls`, `app`, `cli`).
 - **Path & Symlink Hardening (Anti-CVE-2024-48990):** `/proc` and disk reads use bounded file caps and `O_NOFOLLOW` / `rustix::fs` protections rather than blind unbounded reads.
-- **Zero-Knowledge Secret Handling (`NR014`):** `revoke-check` blinds secrets inside `Zeroizing<Vec<u8>>` (`zeroize`), hashes via constant-time comparison (`subtle`), and never prints plaintext secrets or private keys to logs, JSON, SARIF, OpenMetrics, or `Debug` output.
+- **Digest-Only Secret Handling (`NR014`):** `revoke-check` locks credentials inside `Zeroizing<Vec<u8>>` (`zeroize`), matches via constant-time `SHA-256` / `HMAC-SHA256` comparison (`subtle`), and never prints plaintext secrets or private keys to logs, JSON, SARIF, OpenMetrics, or `Debug` output.
 - **Read-Only Kubernetes Auditing (`--k8s-api`):** Uses least-privilege `get`/`list` RBAC rules (opt-in and disabled by default in the Helm chart) with in-memory inspection only.
-- **Continuous Verification:** Every change is gated by `cargo deny`, `cargo audit`, `cargo nextest`, `Miri`, `Kani`, `Verus`, `actionlint`, and `zizmor`.
+- **Verification Gates:** CI runs `cargo fmt`, `cargo clippy`, strict `rustdoc`, `cargo deny`, `cargo test` (`83` workspace tests), and `cargo +nightly miri test -p needreload-domain` on every push; Verus deductive proofs (`verus/state_proofs.rs`), Kani model checking harnesses, `cargo audit`, `actionlint`, and `zizmor` are run locally ahead of releases.
 
 ## Reporting a Vulnerability
 

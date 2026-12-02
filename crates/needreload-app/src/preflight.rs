@@ -164,6 +164,15 @@ fn check_chain_completeness(
     });
 }
 
+/// Formats an `NR015` expiry budget suffix consistently across `scan`, `preflight`, and
+/// `verify-wire`.
+pub(crate) fn format_expiry_budget(alert: &ExpiryAlertFields) -> String {
+    format!(
+        "{} (remaining={}s, life={} permille)",
+        alert.label, alert.seconds_delta, alert.remaining_permille
+    )
+}
+
 fn encrypted_key_finding(key_str: &str, mode: ServiceMode) -> Finding {
     let (severity, msg) = match mode {
         ServiceMode::Postgresql => (
@@ -175,7 +184,7 @@ fn encrypted_key_finding(key_str: &str, mode: ServiceMode) -> Finding {
         _ => (
             Severity::High,
             format!(
-                "Encrypted private key {key_str} prevents non-interactive reload in most daemons (Nginx/Redis/Envoy)"
+                "Encrypted private key {key_str} prevents non-interactive reload in most daemons (Nginx/Redis/Envoy/HAProxy)"
             ),
         ),
     };
@@ -197,7 +206,7 @@ fn encrypted_key_finding(key_str: &str, mode: ServiceMode) -> Finding {
 
 const fn chain_severity(mode: ServiceMode) -> Severity {
     match mode {
-        ServiceMode::Redis | ServiceMode::Kafka => Severity::High,
+        ServiceMode::Redis | ServiceMode::Kafka | ServiceMode::Haproxy => Severity::High,
         _ => Severity::Medium,
     }
 }
@@ -273,10 +282,7 @@ fn check_expiry(
         findings.push(Finding {
             rule_id: Cow::Borrowed("NR015"),
             severity: alert.severity,
-            summary: format!(
-                "Certificate {cert_str} {} (remaining={}s, life={} permille)",
-                alert.label, alert.seconds_delta, alert.remaining_permille
-            ),
+            summary: format!("Certificate {cert_str} {}", format_expiry_budget(&alert)),
             details: FindingKind::CertificateLifecycleAlert {
                 target: String::from(cert_str),
                 seconds_delta: alert.seconds_delta,

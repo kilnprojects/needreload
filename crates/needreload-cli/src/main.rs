@@ -26,8 +26,9 @@ use std::{
 use clap::Parser as _;
 use mimalloc::MiMalloc;
 use needreload_app::{
-    PreflightConfig, RevokeCheckConfig, ScanConfig, ServeConfig, WireTargetSpec, run_doctor,
-    run_preflight, run_revoke_check, run_scan, run_server, run_verify_wire_checked,
+    PreflightConfig, RevokeCheckConfig, ScanConfig, ServeConfig, VerifyWireOptions, WireTargetSpec,
+    run_doctor, run_preflight, run_revoke_check, run_scan, run_server,
+    run_verify_wire_with_options,
 };
 use needreload_domain::{ExpiryPolicy, RawInput, SecretNeedle, VerifiedDigest};
 use needreload_tls::resolve_wire_target;
@@ -39,10 +40,10 @@ use zeroize::Zeroizing;
 
 use crate::{
     cli::{
-        Cli, Commands, DoctorArgs, PreflightArgs, RevokeCheckArgs, ScanArgs, ServeArgs,
-        VerifyWireArgs, parse_wire_arg,
+        Cli, Commands, DoctorArgs, ExpiryThresholdArgs, PreflightArgs, RevokeCheckArgs, ScanArgs,
+        ServeArgs, VerifyWireArgs, parse_wire_arg,
     },
-    output::{emit_doctor_report, emit_error, emit_scan_report},
+    output::{emit_doctor_report, emit_error, emit_scan_report, emit_verify_wire_trust_note},
 };
 
 #[global_allocator]
@@ -108,16 +109,32 @@ async fn exec_scan(args: ScanArgs, host: &str) -> CliResult<u8> {
 async fn exec_verify_wire(args: VerifyWireArgs, host: &str) -> CliResult<u8> {
     let format = args.format;
     let check_cdp = args.check_cdp;
+    let system_trust = args.system_trust;
+    let used_cert = args.cert.is_some();
     let timeout = Duration::from_millis(args.timeout_ms);
+    let expiry_policy = build_expiry_policy(args.expiry)?;
     let target = Box::pin(build_verify_wire_target(args)).await?;
-    let report = Box::pin(run_verify_wire_checked(&target, host, timeout, check_cdp)).await?;
+    let report = Box::pin(run_verify_wire_with_options(
+        &target,
+        host,
+        timeout,
+        check_cdp,
+        VerifyWireOptions {
+            expiry_policy,
+            system_trust,
+        },
+    ))
+    .await?;
     emit_scan_report(&report, format)?;
+    if matches!(format, cli::OutputFormat::Table) && !used_cert && !system_trust {
+        emit_verify_wire_trust_note()?;
+    }
     Ok(report.recommended_exit_code())
 }
 
 fn exec_preflight(args: PreflightArgs, host: &str) -> CliResult<u8> {
     let format = args.format;
-    let cfg = build_preflight_config(args);
+    let cfg = build_preflight_config(args)?;
     let report = run_preflight(&cfg, host)?;
     emit_scan_report(&report, format)?;
     Ok(report.recommended_exit_code())
@@ -134,7 +151,7 @@ fn exec_revoke_check(args: RevokeCheckArgs, host: &str) -> CliResult<u8> {
 async fn exec_serve(args: ServeArgs, host: String) -> CliResult<u8> {
     let token = CancellationToken::new();
     spawn_shutdown_listener(token.clone());
-    let cfg = build_serve_config(args);
+    let cfg = build_serve_config(args)?;
     Box::pin(run_server(cfg, host, token)).await?;
     Ok(0)
 }
@@ -163,41 +180,58 @@ async fn build_verify_wire_target(args: VerifyWireArgs) -> CliResult<WireTargetS
     })
 }
 
-fn build_preflight_config(args: PreflightArgs) -> PreflightConfig {
-    PreflightConfig {
+fn build_expiry_policy(args: ExpiryThresholdArgs) -> CliResult<ExpiryPolicy> {
+    let warn_permille = u16::from(args.warn_pct).saturating_mul(10);
+    let crit_permille = u16::from(args.critical_pct).saturating_mul(10);
+    Ok(ExpiryPolicy::new(
+        args.critical_days,
+        args.warn_days,
+        crit_permille,
+        warn_permille,
+    )?)
+}
+
+fn build_preflight_config(args: PreflightArgs) -> CliResult<PreflightConfig> {
+    let expiry_policy = build_expiry_policy(args.expiry)?;
+    let key_path = match args.key_path {
+        Some(path) => path,
+        None if matches!(args.mode, cli::CliServiceMode::Haproxy) => args.cert_path.clone(),
+        None => {
+            return Err(
+                "KEY_PATH is required unless checking a combined PEM bundle with `--mode haproxy`"
+                    .into(),
+            );
+        },
+    };
+    Ok(PreflightConfig {
         cert_path: args.cert_path,
-        key_path: args.key_path,
+        key_path,
         ca_path: args.ca,
         expected_owner_uid: args.owner_uid,
         service_mode: args.mode.into(),
-        expiry_policy: ExpiryPolicy::default(),
-    }
+        expiry_policy,
+    })
 }
 
-fn build_serve_config(args: ServeArgs) -> ServeConfig {
+fn build_serve_config(args: ServeArgs) -> CliResult<ServeConfig> {
+    let expiry_policy = build_expiry_policy(args.expiry)?;
     let scan = ScanConfig {
         proc_root: args.proc_root,
+        expiry_policy,
         k8s_api: args.k8s_api,
         k8s_kubeconfig: args.k8s_kubeconfig,
         k8s_namespaces: args.k8s_namespaces,
         ..ScanConfig::default()
     };
-    ServeConfig {
+    Ok(ServeConfig {
         listen_addr: args.listen,
         interval: Duration::from_secs(args.interval_secs.max(5)),
         scan,
-    }
+    })
 }
 
 fn build_scan_config(args: ScanArgs) -> CliResult<ScanConfig> {
-    let warn_permille = u16::from(args.warn_pct).saturating_mul(10);
-    let crit_permille = u16::from(args.critical_pct).saturating_mul(10);
-    let expiry_policy = ExpiryPolicy::new(
-        args.critical_days,
-        args.warn_days,
-        crit_permille,
-        warn_permille,
-    )?;
+    let expiry_policy = build_expiry_policy(args.expiry)?;
 
     let mut extra_wire_targets = Vec::with_capacity(args.extra_wires.len());
     for raw in &args.extra_wires {
@@ -350,10 +384,12 @@ mod tests {
             no_ssh: false,
             no_local_wire: true,
             no_cron: true,
-            warn_days: 30,
-            critical_days: 5,
-            warn_pct: 40,
-            critical_pct: 10,
+            expiry: ExpiryThresholdArgs {
+                warn_days: 30,
+                critical_days: 5,
+                warn_pct: 40,
+                critical_pct: 10,
+            },
             timeout_ms: 900,
             keystore_passwords: Vec::new(),
             keystore_pass_files: Vec::new(),
@@ -423,10 +459,7 @@ mod tests {
             no_ssh: false,
             no_local_wire: true,
             no_cron: true,
-            warn_days: 21,
-            critical_days: 7,
-            warn_pct: 33,
-            critical_pct: 15,
+            expiry: ExpiryThresholdArgs::default(),
             timeout_ms: 200,
             keystore_passwords: Vec::new(),
             keystore_pass_files: Vec::new(),
@@ -468,8 +501,10 @@ mod tests {
             client_cert: None,
             client_key: None,
             check_cdp: false,
+            system_trust: false,
             proto: cli::CliWireProtocol::Postgres,
             timeout_ms: 500,
+            expiry: ExpiryThresholdArgs::default(),
             format: OutputFormat::Json,
         }))
         .await?;
@@ -479,12 +514,13 @@ mod tests {
 
         let pre_cfg = build_preflight_config(PreflightArgs {
             cert_path: PathBuf::from("/etc/ssl/srv.pem"),
-            key_path: PathBuf::from("/etc/ssl/srv.key"),
+            key_path: Some(PathBuf::from("/etc/ssl/srv.key")),
             ca: None,
             owner_uid: Some(33),
             mode: cli::CliServiceMode::Postgresql,
+            expiry: ExpiryThresholdArgs::default(),
             format: OutputFormat::Table,
-        });
+        })?;
         if pre_cfg.expected_owner_uid != Some(33) {
             return Err("unexpected owner_uid".into());
         }
@@ -496,7 +532,8 @@ mod tests {
             k8s_api: false,
             k8s_kubeconfig: None,
             k8s_namespaces: Vec::new(),
-        });
+            expiry: ExpiryThresholdArgs::default(),
+        })?;
         if srv_cfg.interval != Duration::from_secs(5) {
             return Err("serve interval floor must be >= 5s".into());
         }
@@ -508,8 +545,10 @@ mod tests {
             client_cert: None,
             client_key: None,
             check_cdp: false,
+            system_trust: false,
             proto: cli::CliWireProtocol::Tls,
             timeout_ms: 50,
+            expiry: ExpiryThresholdArgs::default(),
             format: OutputFormat::Json,
         })))
         .await
@@ -519,16 +558,47 @@ mod tests {
         }
         if Box::pin(dispatch(Commands::Preflight(PreflightArgs {
             cert_path: PathBuf::from("/nonexistent_cert.pem"),
-            key_path: PathBuf::from("/nonexistent_key.key"),
+            key_path: Some(PathBuf::from("/nonexistent_key.key")),
             ca: None,
             owner_uid: None,
             mode: cli::CliServiceMode::Generic,
+            expiry: ExpiryThresholdArgs::default(),
             format: OutputFormat::Json,
         })))
         .await
         .is_ok()
         {
             return Err("preflight on nonexistent cert should fail".into());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn build_preflight_config_supports_single_file_haproxy_mode() -> CliResult<()> {
+        let hap_cfg = build_preflight_config(PreflightArgs {
+            cert_path: PathBuf::from("/etc/haproxy/site.pem"),
+            key_path: None,
+            ca: None,
+            owner_uid: None,
+            mode: cli::CliServiceMode::Haproxy,
+            expiry: ExpiryThresholdArgs::default(),
+            format: OutputFormat::Table,
+        })?;
+        if hap_cfg.key_path != Path::new("/etc/haproxy/site.pem") {
+            return Err("expected haproxy single-file preflight to reuse cert_path".into());
+        }
+        if build_preflight_config(PreflightArgs {
+            cert_path: PathBuf::from("/etc/ssl/srv.pem"),
+            key_path: None,
+            ca: None,
+            owner_uid: None,
+            mode: cli::CliServiceMode::Generic,
+            expiry: ExpiryThresholdArgs::default(),
+            format: OutputFormat::Table,
+        })
+        .is_ok()
+        {
+            return Err("generic preflight without key_path must fail cleanly".into());
         }
         Ok(())
     }

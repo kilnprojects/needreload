@@ -27,9 +27,13 @@ pub mod server;
 )]
 pub(crate) mod telemetry;
 
-pub use config::{PreflightConfig, ScanConfig, ServeConfig, ServiceMode, WireTargetSpec};
+pub use config::{
+    PreflightConfig, ScanConfig, ServeConfig, ServiceMode, VerifyWireOptions, WireTargetSpec,
+};
 pub use doctor::{CapabilityFlags, DoctorReport, NamespaceScope, run_doctor};
-pub use engine::{run_scan, run_verify_wire, run_verify_wire_checked};
+pub use engine::{
+    run_scan, run_verify_wire, run_verify_wire_checked, run_verify_wire_with_options,
+};
 pub use error::{AppError, AppResult};
 pub use exporter::{render_openmetrics, render_sarif_json};
 pub use preflight::run_preflight;

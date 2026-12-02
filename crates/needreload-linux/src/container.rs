@@ -4,6 +4,7 @@
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use memchr::memchr;
@@ -19,9 +20,11 @@ pub struct HostProcessSnapshot {
     pub ctx: ProcessContext,
     /// Process start time in kernel clock ticks since boot (`/proc/<pid>/stat` field 22).
     pub start_time_ticks: u64,
-    /// TLS certificates, keys, keystores, ACME stores, or JWT files extracted from `/proc/<pid>/cmdline`.
+    /// TLS certificates, keys, keystores, ACME stores, or JWT files extracted from
+    /// `/proc/<pid>/cmdline`.
     pub cli_artifact_paths: Vec<PathBuf>,
-    /// Explicit CA truststore paths configured via `/proc/<pid>/cmdline` (e.g. `-Djavax.net.ssl.trustStore=`).
+    /// Explicit CA truststore paths configured via `/proc/<pid>/cmdline` (e.g.
+    /// `-Djavax.net.ssl.trustStore=`).
     pub cli_truststore_paths: Vec<PathBuf>,
 }
 
@@ -47,6 +50,53 @@ pub fn read_proc_boot_time_secs(proc_base: &Path) -> Option<i64> {
     parse_proc_stat_btime(&raw)
 }
 
+/// Returns `(boot_unix_ms, subsecond_accurate)` for accurate post-boot drift (`NR020`).
+///
+/// On real Linux `/proc`, computes `SystemTime::now() - /proc/uptime` (~10 ms precision) to
+/// avoid `/proc/stat` `btime` 1-second floor lag. Falls back cleanly to `btime * 1000` on synthetic
+/// test fixtures (`subsecond_accurate = false`).
+#[must_use]
+pub fn read_proc_boot_time_millis(proc_base: &Path) -> Option<(i64, bool)> {
+    if proc_base == Path::new("/proc")
+        && let Ok(uptime_raw) = crate::read_bounded_nofollow(&proc_base.join("uptime"), 256)
+        && let Some(uptime_ms) = parse_proc_uptime_millis(&uptime_raw)
+        && let Ok(now_dur) = SystemTime::now().duration_since(UNIX_EPOCH)
+    {
+        let now_ms = i64::try_from(now_dur.as_millis()).ok()?;
+        return Some((now_ms.saturating_sub(uptime_ms), true));
+    }
+    read_proc_boot_time_secs(proc_base).map(|btime| (btime.saturating_mul(1_000), false))
+}
+
+#[inline]
+fn parse_proc_uptime_millis(bytes: &[u8]) -> Option<i64> {
+    let text = core::str::from_utf8(bytes).ok()?;
+    let first = text.split_ascii_whitespace().next()?;
+    let (secs_str, frac_str) = first.split_once('.').unwrap_or((first, "0"));
+    let secs = secs_str.parse::<i64>().ok()?;
+    let tens_ms = frac_str
+        .as_bytes()
+        .first()
+        .copied()
+        .filter(u8::is_ascii_digit)
+        .map_or(0_i64, |b| {
+            i64::from(b.saturating_sub(b'0')).saturating_mul(100)
+        });
+    let ones_ms = frac_str
+        .as_bytes()
+        .get(1)
+        .copied()
+        .filter(u8::is_ascii_digit)
+        .map_or(0_i64, |b| {
+            i64::from(b.saturating_sub(b'0')).saturating_mul(10)
+        });
+    Some(
+        secs.saturating_mul(1_000)
+            .saturating_add(tens_ms)
+            .saturating_add(ones_ms),
+    )
+}
+
 #[inline]
 fn parse_proc_stat_btime(bytes: &[u8]) -> Option<i64> {
     let text = core::str::from_utf8(bytes).ok()?;
@@ -58,18 +108,30 @@ fn parse_proc_stat_btime(bytes: &[u8]) -> Option<i64> {
     None
 }
 
-/// Converts kernel clock ticks since boot (`/proc/<pid>/stat` field 22) to UNIX seconds.
+/// Converts kernel clock ticks since boot (`/proc/<pid>/stat` field 22) to UNIX milliseconds
+/// (`10 ms` resolution on standard `USER_HZ=100` Linux hosts).
 #[must_use]
-pub fn ticks_to_unix_secs(boot_time_unix: i64, start_ticks: u64) -> i64 {
+pub fn ticks_to_unix_millis(boot_time_ms: i64, start_ticks: u64) -> i64 {
     #[cfg(unix)]
     let hz = rustix::param::clock_ticks_per_second().max(1);
     #[cfg(not(unix))]
     let hz = 100_u64;
-    let secs = start_ticks
-        .checked_div(hz)
-        .and_then(|s| i64::try_from(s).ok())
-        .unwrap_or(0);
-    boot_time_unix.saturating_add(secs)
+    let millis = start_ticks
+        .checked_mul(1_000)
+        .and_then(|m| m.checked_div(hz))
+        .unwrap_or_else(|| {
+            start_ticks
+                .checked_div(hz)
+                .unwrap_or(0)
+                .saturating_mul(1_000)
+        });
+    boot_time_ms.saturating_add(i64::try_from(millis).unwrap_or(i64::MAX))
+}
+
+/// Converts kernel clock ticks since boot (`/proc/<pid>/stat` field 22) to UNIX seconds.
+#[must_use]
+pub fn ticks_to_unix_secs(boot_time_unix: i64, start_ticks: u64) -> i64 {
+    ticks_to_unix_millis(boot_time_unix.saturating_mul(1_000), start_ticks).div_euclid(1_000)
 }
 
 /// Builds a sanitized [`ProcessContext`] and start tick for a single `/proc/<pid>` entry, reusing
@@ -97,8 +159,12 @@ pub fn inspect_process_context(
     let comm = read_trimmed_line(&path_buf, 128).unwrap_or_default();
     let _ = path_buf.pop();
 
+    path_buf.push("cwd");
+    let pid_cwd = std::fs::read_link(&path_buf).ok();
+    let _ = path_buf.pop();
+
     path_buf.push("cmdline");
-    let cmd = read_cmdline_info(&path_buf);
+    let cmd = read_cmdline_info(&path_buf, pid_cwd.as_deref());
     let _ = path_buf.pop();
 
     path_buf.push("cgroup");
@@ -270,11 +336,11 @@ struct CmdlineInfo {
     truststores: Vec<PathBuf>,
 }
 
-fn read_cmdline_info(path: &Path) -> CmdlineInfo {
+fn read_cmdline_info(path: &Path, pid_cwd: Option<&Path>) -> CmdlineInfo {
     let Ok(bytes) = crate::read_bounded_nofollow(path, 4096) else {
         return CmdlineInfo::default();
     };
-    let scan_paths = memchr(b'/', &bytes).is_some();
+    let scan_paths = memchr(b'/', &bytes).is_some() || memchr(b'.', &bytes).is_some();
     let mut info = CmdlineInfo::default();
 
     for (idx, part) in bytes
@@ -283,7 +349,12 @@ fn read_cmdline_info(path: &Path) -> CmdlineInfo {
         .enumerate()
     {
         if scan_paths {
-            collect_cli_artifact_from_arg(part, &mut info.artifacts, &mut info.truststores);
+            collect_cli_artifact_from_arg(
+                part,
+                pid_cwd,
+                &mut info.artifacts,
+                &mut info.truststores,
+            );
         }
         if idx < 6 {
             append_sanitized_cmdline_arg(idx, part, &mut info.preview);
@@ -318,6 +389,7 @@ fn append_sanitized_cmdline_arg(idx: usize, part: &[u8], out: &mut String) {
 
 fn collect_cli_artifact_from_arg(
     part: &[u8],
+    pid_cwd: Option<&Path>,
     artifacts: &mut Vec<PathBuf>,
     truststores: &mut Vec<PathBuf>,
 ) {
@@ -328,25 +400,31 @@ fn collect_cli_artifact_from_arg(
         .split_once('=')
         .map_or(("", raw_token), |(lhs, rhs)| (lhs, rhs));
     let candidate = candidate_raw.trim_matches('"').trim_matches('\'');
-    if !candidate.starts_with('/')
+    if candidate.is_empty()
         || candidate.starts_with("/dev/")
         || candidate.starts_with("/proc/")
         || candidate.starts_with("/sys/")
     {
         return;
     }
-    if is_cli_truststore_target(flag_part, candidate) {
-        let pb = PathBuf::from(candidate);
-        if !truststores.contains(&pb) {
-            truststores.push(pb);
+    let resolved = if candidate.starts_with('/') {
+        PathBuf::from(candidate)
+    } else if !candidate.contains(char::is_whitespace)
+        && let Some(cwd) = pid_cwd
+    {
+        cwd.join(candidate)
+    } else {
+        return;
+    };
+    let resolved_str = resolved.to_string_lossy();
+    if is_cli_truststore_target(flag_part, &resolved_str) {
+        if !truststores.contains(&resolved) {
+            truststores.push(resolved);
         }
         return;
     }
-    if is_cli_tls_or_secret_artifact(candidate) {
-        let pb = PathBuf::from(candidate);
-        if !artifacts.contains(&pb) {
-            artifacts.push(pb);
-        }
+    if is_cli_tls_or_secret_artifact(&resolved_str) && !artifacts.contains(&resolved) {
+        artifacts.push(resolved);
     }
 }
 
@@ -436,6 +514,10 @@ mod tests {
             parse_proc_stat_btime(b"cpu  1 2 3\nbtime 1700000000\n"),
             Some(1_700_000_000)
         );
+        assert_eq!(
+            parse_proc_uptime_millis(b"12406.32 84836.81\n"),
+            Some(12_406_320)
+        );
         assert!(ticks_to_unix_secs(1_700_000_000, 500) >= 1_700_000_000);
     }
 
@@ -448,7 +530,7 @@ mod tests {
             &cmd,
             b"/usr/bin/app\0--token=secret123\0--a=1\0--b=2\0--c=3\0--d=4\0--tls-cert=/etc/caddy/site.pem\0--crl\0/etc/ssl/mtls.crl\0--certificatesresolvers.le.acme.storage=/etc/traefik/acme.json\0-Djavax.net.ssl.keyStore=/etc/kafka/server.jks\0-Djavax.net.ssl.trustStore=/etc/ssl/certs/java/cacerts\0",
         )?;
-        let cmd_info = read_cmdline_info(&cmd);
+        let cmd_info = read_cmdline_info(&cmd, None);
         if !cmd_info.preview.contains("--token=<REDACTED>")
             || cmd_info.preview.contains("secret123")
             || !cmd_info
@@ -468,6 +550,13 @@ mod tests {
                 .contains(&PathBuf::from("/etc/ssl/certs/java/cacerts"))
         {
             return Err("cmdline artifact extraction or redaction failed".into());
+        }
+
+        let rel_cmd = tmp.path().join("rel_cmdline");
+        std::fs::write(&rel_cmd, b"python3\0server.py\0vault.pem\0")?;
+        let rel_info = read_cmdline_info(&rel_cmd, Some(tmp.path()));
+        if !rel_info.artifacts.contains(&tmp.path().join("vault.pem")) {
+            return Err("expected relative cmdline artifact resolved via cwd".into());
         }
         Ok(())
     }

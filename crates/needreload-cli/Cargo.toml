@@ -9,7 +9,7 @@ repository.workspace = true
 readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
-description = "Zero-blindspot CLI auditing Linux/container TLS reload drift, EnvironmentFile divergence, pre-SIGHUP safety, and zero-knowledge secret revocation"
+description = "CLI auditing Linux/container TLS reload drift, EnvironmentFile divergence, pre-SIGHUP safety, and digest-only secret revocation"
 
 [[bin]]
 name = "needreload"

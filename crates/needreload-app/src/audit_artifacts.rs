@@ -11,12 +11,17 @@ use std::{
 use needreload_domain::{
     CertExpiryStatus, Finding, FindingKind, ProcessContext, RemediationAction, Severity,
 };
-use needreload_linux::{extract_file_meta, ticks_to_unix_secs};
+use needreload_linux::{extract_file_meta, file_mtime_millis, ticks_to_unix_millis};
 use needreload_tls::{inspect_crl_file, inspect_session_ticket_key_file, inspect_ssh_cert_file};
 
 use crate::{config::ScanConfig, telemetry::TelemetryCollector};
 
-const BOOT_MTIME_GRACE_SECS: i64 = 5;
+/// Grace window when computing post-boot disk mutation drift (`NR020`/`NR021`):
+/// `50 ms` when boot timestamp came from `/proc/uptime` (~10 ms precision),
+/// `1000 ms` fallback when only integer-second `/proc/stat btime` is available.
+pub(crate) const fn boot_drift_grace_ms(subsecond_accurate: bool) -> i64 {
+    if subsecond_accurate { 50 } else { 1_000 }
+}
 
 /// Tracked read-and-close or open credential artifact tied to a live process boot timestamp.
 #[derive(Debug, Clone)]
@@ -272,7 +277,7 @@ fn map_ssh_expiry_status(status: CertExpiryStatus) -> Option<SshAlertMeta> {
 
 /// Shared inputs for evaluating read-and-close post-boot disk mutation drift (`NR020`).
 pub(crate) struct BootDriftContext<'a> {
-    pub proc_boot_unix: Option<i64>,
+    pub proc_boot_timing: Option<(i64, bool)>,
     pub boot_artifacts: &'a [ProcBootArtifact],
     pub ssh_watch_paths: &'a [PathBuf],
     pub sshd_procs: &'a [(ProcessContext, u64)],
@@ -285,7 +290,7 @@ pub(crate) struct BootDriftContext<'a> {
 /// on-disk certificate, key, CRL, or SSH artifact was updated AFTER the process (and any newer
 /// child workers) started (`NR020`).
 pub(crate) fn audit_post_boot_disk_drift(dctx: &BootDriftContext<'_>, findings: &mut Vec<Finding>) {
-    let Some(boot_unix) = dctx.proc_boot_unix else {
+    let Some((boot_ms, subsecond_accurate)) = dctx.proc_boot_timing else {
         return;
     };
     let mut emitted: HashSet<(u32, PathBuf)> = HashSet::new();
@@ -293,7 +298,8 @@ pub(crate) fn audit_post_boot_disk_drift(dctx: &BootDriftContext<'_>, findings: 
     for art in dctx.boot_artifacts {
         eval_candidate(
             ArtifactCandidate {
-                boot_unix,
+                boot_ms,
+                subsecond_accurate,
                 ctx: &art.ctx,
                 start_ticks: art.start_ticks,
                 path: &art.path,
@@ -309,7 +315,8 @@ pub(crate) fn audit_post_boot_disk_drift(dctx: &BootDriftContext<'_>, findings: 
         for ssh_path in dctx.ssh_watch_paths {
             eval_candidate(
                 ArtifactCandidate {
-                    boot_unix,
+                    boot_ms,
+                    subsecond_accurate,
                     ctx,
                     start_ticks: *start_ticks,
                     path: ssh_path,
@@ -325,7 +332,8 @@ pub(crate) fn audit_post_boot_disk_drift(dctx: &BootDriftContext<'_>, findings: 
 
 #[derive(Clone, Copy)]
 struct ArtifactCandidate<'a> {
-    boot_unix: i64,
+    boot_ms: i64,
+    subsecond_accurate: bool,
     ctx: &'a ProcessContext,
     start_ticks: u64,
     path: &'a Path,
@@ -362,9 +370,12 @@ fn eval_candidate(
             .copied()
             .unwrap_or(0),
     );
-    let proc_started = ticks_to_unix_secs(cand.boot_unix, latest_tick);
-    let mtime = extract_file_meta(&meta).mtime_secs;
-    if mtime <= proc_started.saturating_add(BOOT_MTIME_GRACE_SECS) {
+    let proc_started_ms = ticks_to_unix_millis(cand.boot_ms, latest_tick);
+    let proc_started = proc_started_ms.div_euclid(1_000);
+    let mf = extract_file_meta(&meta);
+    let mtime = mf.mtime_secs;
+    let mtime_ms = file_mtime_millis(&mf);
+    if mtime_ms <= proc_started_ms.saturating_add(boot_drift_grace_ms(cand.subsecond_accurate)) {
         return;
     }
     findings.push(Finding {
@@ -399,17 +410,50 @@ pub(crate) fn is_crl_path(p: &str) -> bool {
 
 #[inline]
 pub(crate) fn is_ticket_key_path(p: &str) -> bool {
-    let ext_ticket = Path::new(p)
+    let path = Path::new(p);
+    if path
         .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("ticket"));
-    if ext_ticket {
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("ticket"))
+    {
         return true;
     }
-    let lower = p.to_ascii_lowercase();
-    lower.contains("session_ticket")
-        || lower.contains("ticket.key")
-        || lower.contains("tls-ticket")
-        || lower.contains("stek")
+    let Some(lower_name) = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_ascii_lowercase)
+    else {
+        return false;
+    };
+    if lower_name.contains("session_ticket")
+        || lower_name.contains("ticket.key")
+        || lower_name.contains("tls-ticket")
+    {
+        return true;
+    }
+    let ext_lower = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase);
+    let doc_or_code = matches!(
+        ext_lower.as_deref(),
+        Some(
+            "rs" | "md"
+                | "txt"
+                | "json"
+                | "yml"
+                | "yaml"
+                | "toml"
+                | "c"
+                | "h"
+                | "py"
+                | "go"
+                | "js"
+                | "ts"
+                | "html"
+                | "sh"
+        )
+    );
+    !doc_or_code && lower_name.contains("stek")
 }
 
 #[inline]
@@ -501,7 +545,7 @@ mod tests {
         let mut drift_findings = Vec::new();
         audit_post_boot_disk_drift(
             &BootDriftContext {
-                proc_boot_unix: Some(older_boot_unix),
+                proc_boot_timing: Some((older_boot_unix.saturating_mul(1_000), false)),
                 boot_artifacts: core::slice::from_ref(&art),
                 ssh_watch_paths: &[],
                 sshd_procs: &[],
@@ -522,7 +566,7 @@ mod tests {
         let mut suppressed = Vec::new();
         audit_post_boot_disk_drift(
             &BootDriftContext {
-                proc_boot_unix: Some(older_boot_unix),
+                proc_boot_timing: Some((older_boot_unix.saturating_mul(1_000), false)),
                 boot_artifacts: &[art],
                 ssh_watch_paths: &[],
                 sshd_procs: &[],
@@ -534,6 +578,60 @@ mod tests {
         );
         if !suppressed.is_empty() {
             return Err("expected child reload worker generation to suppress NR020".into());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn detects_200ms_and_1200ms_post_boot_drift_precisely()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let vault_cert = tmp.path().join("fast_vault.pem");
+        fs::write(&vault_cert, b"NEW_CERT")?;
+        let meta_fields = extract_file_meta(&fs::metadata(&vault_cert)?);
+        let modified_ms = file_mtime_millis(&meta_fields);
+        let empty_map = HashMap::new();
+        let empty_set = HashSet::new();
+        let empty_keys = HashSet::new();
+
+        for (delta_ms, subsecond_accurate) in [(1_200_i64, false), (200_i64, true)] {
+            let start_ms = modified_ms.saturating_sub(delta_ms);
+            let boot_ms = start_ms.saturating_sub(500);
+            let rem_ticks = u64::try_from(
+                start_ms
+                    .saturating_sub(boot_ms)
+                    .checked_div(10)
+                    .unwrap_or(0),
+            )
+            .unwrap_or(0);
+            let vault_art = ProcBootArtifact {
+                ctx: sample_process(51, "vault-agent"),
+                start_ticks: rem_ticks,
+                path: vault_cert.clone(),
+                detail: "cmdline",
+            };
+            let mut findings = Vec::new();
+            audit_post_boot_disk_drift(
+                &BootDriftContext {
+                    proc_boot_timing: Some((boot_ms, subsecond_accurate)),
+                    boot_artifacts: &[vault_art],
+                    ssh_watch_paths: &[],
+                    sshd_procs: &[],
+                    latest_child_tick_by_ppid: &empty_map,
+                    verified_wire_paths: &empty_set,
+                    fd_drifted_keys: &empty_keys,
+                },
+                &mut findings,
+            );
+            if findings.len() != 1 || findings.first().map(|f| f.rule_id.as_ref()) != Some("NR020")
+            {
+                return Err(format!("expected NR020 on {delta_ms}ms post-boot mutation").into());
+            }
+        }
+        if is_ticket_key_path("/repo/src/stek_notes.md")
+            || !is_ticket_key_path("/etc/tls/ticket.key")
+        {
+            return Err("ticket key matcher misclassified doc vs real ticket key".into());
         }
         Ok(())
     }

@@ -9,7 +9,7 @@ repository.workspace = true
 readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
-description = "Application orchestration engine, preflight SPKI/CA validator, zero-knowledge revoke gate, SARIF/OpenMetrics exporters, and daemon server for needreload"
+description = "Application orchestration engine, preflight SPKI/CA validator, digest-only revoke gate, SARIF/OpenMetrics exporters, and daemon server for needreload"
 
 [lints]
 workspace = true

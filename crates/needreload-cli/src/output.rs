@@ -83,6 +83,18 @@ pub(crate) fn emit_doctor_report(
     Ok(())
 }
 
+/// Writes a concise trust-scope hint for `verify-wire` table output when neither `--cert` nor
+/// `--system-trust` was supplied.
+pub(crate) fn emit_verify_wire_trust_note() -> io::Result<()> {
+    let stdout = io::stdout();
+    let mut writer = BufWriter::new(stdout.lock());
+    writeln!(
+        writer,
+        "note: self-signed/internal PKIs are allowed by default in verify-wire; pass --cert <FILE> to pin disk identity or --system-trust to verify OS CA trust."
+    )?;
+    writer.flush()
+}
+
 /// Emits a fatal error cleanly to locked `stderr`.
 pub(crate) fn emit_error(msg: &str) {
     let stderr = io::stderr();

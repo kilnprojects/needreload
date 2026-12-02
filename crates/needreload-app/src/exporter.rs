@@ -107,6 +107,7 @@ pub fn render_openmetrics(report: &ScanReport) -> AppResult<String> {
     append_rule_metrics(&mut out, report)?;
     append_scan_stat_metrics(&mut out, report)?;
     append_cert_and_crl_metrics(&mut out, report)?;
+    fmt_line(&mut out, format_args!("# EOF"))?;
 
     Ok(out)
 }
@@ -547,6 +548,7 @@ mod tests {
             || !sarif.contains("\"NR020\"")
             || !sarif.contains("needreload finding")
             || !metrics.contains("needreload_findings_by_rule")
+            || !metrics.ends_with("# EOF\n")
         {
             return Err(AppError::Io {
                 detail: Box::from("exporter output missing expected SARIF or OpenMetrics entries"),

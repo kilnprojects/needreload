@@ -108,6 +108,8 @@ pub struct WireProbeOutcome {
     pub cert: CertIdentity,
     /// Raw DER bytes of the presented leaf certificate (used for opt-in CDP/CRL verification).
     pub leaf_der: Vec<u8>,
+    /// Full raw DER certificate chain captured during handshake (`chain[0]` is leaf).
+    pub chain: Vec<CertificateDer<'static>>,
     /// Earliest expiring intermediate CA certificate inside the wire chain (`2 <= len <= 16`).
     pub earliest_intermediate: Option<ChainMemberExpiry>,
     /// True if server presented a non-self-signed leaf with chain length 1.
@@ -142,18 +144,76 @@ pub async fn resolve_wire_target(
             endpoint: Box::from(trimmed),
             detail: format!("invalid TCP port '{port_str}': {err}").into_boxed_str(),
         })?;
-    let addr = tokio::net::lookup_host((host_clean, port))
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host_clean, port))
         .await
         .map_err(|err| TlsInspectError::WireProbeFailed {
             endpoint: Box::from(trimmed),
             detail: format!("DNS lookup failed: {err}").into_boxed_str(),
         })?
-        .next()
+        .collect();
+    let addr = addrs
+        .iter()
+        .copied()
+        .find(SocketAddr::is_ipv4)
+        .or_else(|| addrs.first().copied())
         .ok_or_else(|| TlsInspectError::WireProbeFailed {
             endpoint: Box::from(trimmed),
             detail: Box::from("DNS lookup returned zero socket addresses"),
         })?;
     Ok((addr, Some(String::from(host_clean))))
+}
+
+/// Returns `true` when `hostname` matches a DNS SAN (supporting RFC 6125 single-label wildcards
+/// like `*.example.com`) or, when SANs are absent, the leaf `CN=` attribute.
+#[must_use]
+pub fn san_matches_hostname(cert: &CertIdentity, hostname: &str) -> bool {
+    let target = hostname.trim().trim_end_matches('.');
+    if target.is_empty() {
+        return false;
+    }
+    if cert
+        .sans
+        .iter()
+        .any(|san| dns_pattern_matches(san.trim().trim_end_matches('.'), target))
+    {
+        return true;
+    }
+    if cert.sans.is_empty()
+        && let Some(cn) = extract_cn_from_subject(&cert.subject)
+    {
+        return dns_pattern_matches(cn.trim().trim_end_matches('.'), target);
+    }
+    false
+}
+
+fn dns_pattern_matches(pattern: &str, host: &str) -> bool {
+    if pattern.eq_ignore_ascii_case(host) {
+        return true;
+    }
+    let Some(suffix) = pattern.strip_prefix("*.") else {
+        return false;
+    };
+    if suffix.is_empty() || !suffix.contains('.') || host.len() <= suffix.len().saturating_add(1) {
+        return false;
+    }
+    let split_at = host.len().saturating_sub(suffix.len());
+    let (prefix, tail) = host.split_at(split_at);
+    let Some(label) = prefix.strip_suffix('.') else {
+        return false;
+    };
+    !label.is_empty() && !label.contains('.') && tail.eq_ignore_ascii_case(suffix)
+}
+
+fn extract_cn_from_subject(subject: &str) -> Option<&str> {
+    for part in subject.split(',') {
+        let trimmed = part.trim();
+        if let Some((k, v)) = trimmed.split_once('=')
+            && k.trim().eq_ignore_ascii_case("CN")
+        {
+            return Some(v.trim());
+        }
+    }
+    None
 }
 
 /// Read-only passive verifier capturing the server's presented certificate chain without trusting
@@ -394,10 +454,74 @@ async fn perform_tls_capture(
         alpn,
         cert,
         leaf_der,
+        chain,
         earliest_intermediate,
         incomplete_chain,
         ocsp_staple,
     })
+}
+
+const MAX_SYSTEM_CA_BUNDLE_BYTES: usize = 4 * 1024 * 1024;
+const SYSTEM_CA_BUNDLE_PATHS: &[&str] = &[
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/ssl/cert.pem",
+    "/etc/ssl/ca-bundle.pem",
+    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+];
+
+fn load_system_root_store() -> Result<rustls::RootCertStore, String> {
+    let mut store = rustls::RootCertStore::empty();
+    let mut loaded_any = false;
+    for path_str in SYSTEM_CA_BUNDLE_PATHS {
+        let path = std::path::Path::new(path_str);
+        if let Ok(raw) = read_bounded_tls_file(path, MAX_SYSTEM_CA_BUNDLE_BYTES) {
+            let certs: Vec<CertificateDer<'static>> =
+                CertificateDer::pem_slice_iter(&raw).flatten().collect();
+            let (added, _) = store.add_parsable_certificates(certs);
+            if added > 0 {
+                loaded_any = true;
+                break;
+            }
+        }
+    }
+    if !loaded_any {
+        return Err(String::from("no system CA trust bundle readable on host"));
+    }
+    Ok(store)
+}
+
+/// Validates a captured wire certificate chain against the host's OS root CA trust store.
+///
+/// # Errors
+/// Returns a concise human-readable verification failure reason when OS trust verification fails
+/// or no host CA trust bundle is readable.
+pub fn verify_chain_against_system_trust(
+    chain: &[CertificateDer<'_>],
+    bind_addr: SocketAddr,
+    sni_override: Option<&str>,
+) -> Result<(), String> {
+    let (end_entity, intermediates) = chain
+        .split_first()
+        .ok_or_else(|| String::from("certificate chain is empty"))?;
+    let store = load_system_root_store()?;
+    let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
+        Arc::new(store),
+        shared_crypto_provider(),
+    )
+    .build()
+    .map_err(|err| format!("failed to build system trust verifier: {err}"))?;
+    let server_name = build_server_name(sni_override, bind_addr);
+    verifier
+        .verify_server_cert(
+            end_entity,
+            intermediates,
+            &server_name,
+            &[],
+            UnixTime::now(),
+        )
+        .map(|_| ())
+        .map_err(|err| err.to_string())
 }
 
 async fn negotiate_postgres_ssl(stream: &mut TcpStream, label: &str) -> TlsInspectResult<()> {
@@ -1052,6 +1176,48 @@ mod tests {
             || sql_res.protocol != "mysql_ssl"
         {
             return Err("unexpected protocol label".into());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn validates_san_and_rfc6125_wildcards_cleanly() {
+        let mk = |sans: Vec<&str>, subj: &str| CertIdentity {
+            subject: String::from(subj),
+            issuer: String::from("CN=CA"),
+            serial_hex: String::from("01"),
+            sha256_der_hex: String::from("aa"),
+            spki_sha256_hex: String::from("bb"),
+            not_before_unix: 0,
+            not_after_unix: 10,
+            chain_len: 2,
+            sans: sans.into_iter().map(String::from).collect(),
+        };
+        let wild = mk(vec!["*.badssl.com"], "CN=*.badssl.com");
+        assert!(san_matches_hostname(&wild, "expired.badssl.com"));
+        assert!(!san_matches_hostname(&wild, "badssl.com"));
+        assert!(!san_matches_hostname(&wild, "a.b.badssl.com"));
+
+        let wrong = mk(vec!["wrong.example"], "CN=wrong.example");
+        assert!(!san_matches_hostname(&wrong, "wrong.host.badssl.com"));
+
+        let legacy = mk(Vec::new(), "O=Test, CN=api.internal");
+        assert!(san_matches_hostname(&legacy, "API.INTERNAL"));
+        assert!(!san_matches_hostname(&legacy, "other.internal"));
+    }
+
+    #[test]
+    fn self_signed_cert_is_rejected_by_system_trust_check()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let ck = rcgen::generate_simple_self_signed(vec![String::from("self-signed.local")])?;
+        let der = CertificateDer::from(ck.cert.der().to_vec());
+        let res = verify_chain_against_system_trust(
+            &[der],
+            "127.0.0.1:443".parse()?,
+            Some("self-signed.local"),
+        );
+        if res.is_ok() {
+            return Err("self-signed cert must not verify against system CA trust".into());
         }
         Ok(())
     }

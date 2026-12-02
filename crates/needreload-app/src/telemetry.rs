@@ -16,8 +16,9 @@ use needreload_tls::{
 };
 
 use crate::{
-    audit_infra::append_intermediate_expiry_finding, config::ScanConfig,
-    preflight::expiry_to_finding_fields,
+    audit_infra::append_intermediate_expiry_finding,
+    config::ScanConfig,
+    preflight::{expiry_to_finding_fields, format_expiry_budget},
 };
 
 const MAX_OBSERVED_CERTS: usize = 4096;
@@ -241,8 +242,8 @@ fn audit_single_kube_entry(
             rule_id: Cow::Borrowed("NR015"),
             severity: alert.severity,
             summary: format!(
-                "Kubernetes cert {label} {} (life={} permille)",
-                alert.label, alert.remaining_permille
+                "Kubernetes cert {label} {}",
+                format_expiry_budget(&alert)
             ),
             details: FindingKind::CertificateLifecycleAlert {
                 target: label.clone(),

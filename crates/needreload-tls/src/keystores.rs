@@ -12,7 +12,7 @@ use crate::{
     artifacts::{decode_base64_lines, decode_base64url},
     cert_disk::{
         ChainMemberExpiry, chain_intermediates_earliest_expiry, identity_from_der_chain,
-        parse_cert_chain_bytes,
+        parse_cert_chain_bytes, spki_hex_from_key_bytes,
     },
     error::{TlsInspectError, TlsInspectResult},
     fs_meta::{extract_tls_meta, read_bounded_tls_file},
@@ -71,6 +71,17 @@ pub struct KeystoreInspectionSummary {
     pub entries: Vec<KeystoreCertEntry>,
 }
 
+/// Key pairing state observed for an entry inside Traefik `acme.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcmeKeyStatus {
+    /// Embedded private key parsed cleanly and matches leaf certificate SPKI.
+    Valid,
+    /// `key` field is missing, empty, or failed PEM/DER decoding.
+    MissingOrMalformed,
+    /// Decoded private key SPKI SHA-256 diverges from leaf certificate SPKI (`NR005`).
+    SpkiMismatch,
+}
+
 /// One TLS certificate entry inside Traefik `acme.json`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AcmeCertEntry {
@@ -84,8 +95,8 @@ pub struct AcmeCertEntry {
     pub earliest_intermediate: Option<ChainMemberExpiry>,
     /// True if leaf lacks intermediate CA chain.
     pub incomplete_chain: bool,
-    /// True if `key` payload was empty or malformed.
-    pub missing_or_empty_key: bool,
+    /// Embedded private key validation outcome.
+    pub key_status: AcmeKeyStatus,
 }
 
 /// Inspection summary for a Traefik `acme.json` file.
@@ -325,10 +336,17 @@ pub fn inspect_traefik_acme_json(path: &Path) -> TlsInspectResult<AcmeStoreInspe
                 .domain
                 .and_then(|d| d.main)
                 .unwrap_or_else(|| String::from("<unknown>"));
-            let missing_or_empty_key = item
+            let decoded_key = item
                 .key
                 .as_deref()
-                .is_none_or(|k| decode_base64_lines(k.as_bytes()).is_none_or(|b| b.is_empty()));
+                .and_then(|k| decode_base64_lines(k.as_bytes()))
+                .filter(|b| !b.is_empty())
+                .map(Zeroizing::new);
+            let mut key_status = if decoded_key.is_some() {
+                AcmeKeyStatus::Valid
+            } else {
+                AcmeKeyStatus::MissingOrMalformed
+            };
             let Some(cert_b64) = item.certificate else {
                 continue;
             };
@@ -337,6 +355,17 @@ pub fn inspect_traefik_acme_json(path: &Path) -> TlsInspectResult<AcmeStoreInspe
             };
             let source = format!("{}:{domain}", path.display());
             if let Ok((leaf, incomplete_chain)) = parse_cert_chain_bytes(&cert_pem, &source) {
+                if let Some(key_bytes) = decoded_key.as_deref() {
+                    match spki_hex_from_key_bytes(key_bytes, &source) {
+                        Ok(Some(key_spki)) if key_spki != leaf.spki_sha256_hex => {
+                            key_status = AcmeKeyStatus::SpkiMismatch;
+                        },
+                        Ok(_) => {},
+                        Err(_) => {
+                            key_status = AcmeKeyStatus::MissingOrMalformed;
+                        },
+                    }
+                }
                 let ders: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&cert_pem)
                     .flatten()
                     .collect();
@@ -346,7 +375,7 @@ pub fn inspect_traefik_acme_json(path: &Path) -> TlsInspectResult<AcmeStoreInspe
                     leaf,
                     earliest_intermediate: chain_intermediates_earliest_expiry(&ders),
                     incomplete_chain,
-                    missing_or_empty_key,
+                    key_status,
                 });
             }
         }
@@ -514,8 +543,13 @@ mod tests {
         );
         fs::write(&acme_path, json)?;
         let acme = inspect_traefik_acme_json(&acme_path)?;
-        if acme.entries.len() != 1 {
-            return Err("expected 1 Traefik acme.json certificate entry".into());
+        if acme.entries.len() != 1
+            || acme
+                .entries
+                .first()
+                .is_some_and(|e| e.key_status != AcmeKeyStatus::Valid)
+        {
+            return Err("expected 1 matching Traefik acme.json certificate entry".into());
         }
 
         let jwt_path = tmp.path().join("token");
@@ -555,6 +589,29 @@ mod tests {
         let summary = inspect_keystore_file(&jks_path, &[])?;
         if summary.format != KeystoreFormatKind::Jks || summary.entries.len() != 1 {
             return Err("expected JKS v2 entry extraction without password".into());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn detects_traefik_acme_spki_mismatch() -> Result<(), Box<dyn core::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let cert_pair = rcgen::generate_simple_self_signed(vec![String::from("edge.example")])?;
+        let wrong_pair = rcgen::generate_simple_self_signed(vec![String::from("edge.example")])?;
+        let bad_acme_path = tmp.path().join("bad_acme.json");
+        let bad_json = format!(
+            "{{\"le\":{{\"Certificates\":[{{\"domain\":{{\"main\":\"edge.example\"}},\"certificate\":\"{}\",\"key\":\"{}\"}}]}}}}",
+            encode_b64_test(cert_pair.cert.pem().as_bytes()),
+            encode_b64_test(wrong_pair.signing_key.serialize_pem().as_bytes()),
+        );
+        fs::write(&bad_acme_path, bad_json)?;
+        let bad_acme = inspect_traefik_acme_json(&bad_acme_path)?;
+        if !bad_acme
+            .entries
+            .first()
+            .is_some_and(|e| e.key_status == AcmeKeyStatus::SpkiMismatch)
+        {
+            return Err("expected Traefik acme.json SPKI mismatch status".into());
         }
         Ok(())
     }

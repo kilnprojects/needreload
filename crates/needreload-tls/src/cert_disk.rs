@@ -281,9 +281,10 @@ pub fn identity_from_der_chain(
     Ok((identity, incomplete_chain))
 }
 
-/// Scans intermediate CA entries (`chain[1..]`) in bounded chains (`<= 16` certs).
+/// Scans non-root intermediate CA entries (`chain[1..]`) in bounded chains (`<= 16` certs).
 ///
-/// Catches silent intermediate expiry while ignoring large system root trust bundles.
+/// Catches silent intermediate expiry while ignoring self-signed Root CAs (`subject == issuer`)
+/// optionally bundled on wire and large system root trust bundles.
 #[must_use]
 pub fn chain_intermediates_earliest_expiry(
     chain: &[CertificateDer<'_>],
@@ -296,6 +297,9 @@ pub fn chain_intermediates_earliest_expiry(
         let Ok((_, cert)) = X509Certificate::from_der(der.as_ref()) else {
             continue;
         };
+        if cert.subject() == cert.issuer() {
+            continue;
+        }
         let nb = cert.validity().not_before.timestamp();
         let na = cert.validity().not_after.timestamp();
         let take = best.as_ref().is_none_or(|cur| na < cur.not_after_unix);

@@ -386,7 +386,7 @@ pub fn same_socket_lineage(a: &ProcessContext, b: &ProcessContext) -> bool {
 /// Complete audit finding pairing root cause, process attribution, and safe remediation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Finding {
-    /// Deterministic rule code (`NR001..NR023`) stable across CLI, SARIF, and future UI.
+    /// Deterministic rule code (`NR001..NR024`) stable across CLI, SARIF, and OpenMetrics outputs.
     pub rule_id: Cow<'static, str>,
     /// Severity level determining exit code and alert routing.
     pub severity: Severity,

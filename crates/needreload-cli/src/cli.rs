@@ -2,7 +2,7 @@
 
 use std::{net::SocketAddr, path::PathBuf};
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use needreload_app::{ServiceMode, WireTargetSpec};
 use needreload_tls::WireProtocol;
 
@@ -94,6 +94,8 @@ pub(crate) enum CliServiceMode {
     Envoy,
     /// Apache Kafka keystore & chain checks.
     Kafka,
+    /// HAProxy combined/fullchain PEM & reload safety checks.
+    Haproxy,
 }
 
 impl From<CliServiceMode> for ServiceMode {
@@ -105,6 +107,7 @@ impl From<CliServiceMode> for ServiceMode {
             CliServiceMode::Redis => Self::Redis,
             CliServiceMode::Envoy => Self::Envoy,
             CliServiceMode::Kafka => Self::Kafka,
+            CliServiceMode::Haproxy => Self::Haproxy,
         }
     }
 }
@@ -116,13 +119,15 @@ pub(crate) enum Commands {
     /// `EnvironmentFile`s, dormant cron jobs, and Disk-vs-Wire live TLS listeners.
     Scan(Box<ScanArgs>),
 
-    /// Compare the live certificate presented on a network port against an on-disk PEM/DER file.
+    /// Compare the live certificate presented on a network port against an on-disk PEM/DER file,
+    /// SAN/SNI hostname, SC-081v3 expiry, intermediate chain, OCSP staple, and optional HTTP CRL
+    /// CDP revocation (does not enforce OS CA trust so private/self-signed PKIs can be audited).
     VerifyWire(VerifyWireArgs),
 
     /// Validate cert/key SPKI match, CA signature, permissions, and daemon traps BEFORE `SIGHUP`.
     Preflight(PreflightArgs),
 
-    /// Zero-knowledge `safe-to-revoke` gate verifying whether any running PID, env file, or
+    /// Digest-only `safe-to-revoke` gate verifying whether any running PID, env file, or
     /// dormant scheduled cron job still references a compromised/rotated credential digest.
     RevokeCheck(RevokeCheckArgs),
 
@@ -168,7 +173,8 @@ pub(crate) struct ScanArgs {
     #[arg(long, default_value_t = false)]
     pub no_cron: bool,
 
-    /// Directories scanned for OpenSSH `*-cert.pub` host/CA certificates (defaults to `/etc/ssh` on host `/proc`).
+    /// Directories scanned for OpenSSH `*-cert.pub` host/CA certificates (defaults to `/etc/ssh`
+    /// on host `/proc`).
     #[arg(long = "ssh-dir", value_name = "PATH")]
     pub ssh_dirs: Vec<PathBuf>,
 
@@ -176,24 +182,12 @@ pub(crate) struct ScanArgs {
     #[arg(long, default_value_t = false)]
     pub no_ssh: bool,
 
-    /// Warning expiry threshold in days (`SC-081v3`).
-    #[arg(long, default_value_t = 21)]
-    pub warn_days: u32,
-
-    /// Critical expiry threshold in days.
-    #[arg(long, default_value_t = 7)]
-    pub critical_days: u32,
-
-    /// Warning threshold as percentage of issued lifetime remaining (`0..=100`).
-    #[arg(long, default_value_t = 33)]
-    pub warn_pct: u8,
-
-    /// Critical threshold as percentage of issued lifetime remaining (`0..=100`).
-    #[arg(long, default_value_t = 15)]
-    pub critical_pct: u8,
+    /// Shared `SC-081v3` fixed-day and bounded proportional expiry thresholds (`NR015`).
+    #[command(flatten)]
+    pub expiry: ExpiryThresholdArgs,
 
     /// Wire probe timeout in milliseconds.
-    #[arg(long, default_value_t = 1500)]
+    #[arg(long, visible_alias = "wire-timeout-ms", default_value_t = 1500)]
     pub timeout_ms: u64,
 
     /// Optional passphrase(s) to decrypt password-protected PKCS#12 (`.p12`/`.pfx`) archives.
@@ -235,6 +229,37 @@ pub(crate) struct ScanArgs {
     pub k8s_namespaces: Vec<String>,
 }
 
+/// Shared `SC-081v3` fixed-day and proportional expiry threshold flags across audit subcommands.
+#[derive(Debug, Clone, Copy, Args)]
+pub(crate) struct ExpiryThresholdArgs {
+    /// Warning expiry threshold in days (`SC-081v3`).
+    #[arg(long, default_value_t = 14)]
+    pub warn_days: u32,
+
+    /// Critical expiry threshold in days.
+    #[arg(long, default_value_t = 7)]
+    pub critical_days: u32,
+
+    /// Warning threshold as percentage of issued lifetime remaining (`0..=100`, capped at 28d).
+    #[arg(long, default_value_t = 20)]
+    pub warn_pct: u8,
+
+    /// Critical threshold as percentage of issued lifetime remaining (`0..=100`, capped at 14d).
+    #[arg(long, default_value_t = 10)]
+    pub critical_pct: u8,
+}
+
+impl Default for ExpiryThresholdArgs {
+    fn default() -> Self {
+        Self {
+            warn_days: 14,
+            critical_days: 7,
+            warn_pct: 20,
+            critical_pct: 10,
+        }
+    }
+}
+
 /// Arguments for `needreload verify-wire`.
 #[derive(Debug, Parser)]
 pub(crate) struct VerifyWireArgs {
@@ -250,11 +275,13 @@ pub(crate) struct VerifyWireArgs {
     #[arg(long)]
     pub sni: Option<String>,
 
-    /// Optional client certificate PEM/DER chain for mTLS authentication (`requires --client-key`).
+    /// Optional client certificate PEM/DER chain for mTLS authentication (`requires
+    /// --client-key`).
     #[arg(long, requires = "client_key", value_name = "PATH")]
     pub client_cert: Option<PathBuf>,
 
-    /// Optional client private key PEM/DER path for mTLS authentication (`requires --client-cert`).
+    /// Optional client private key PEM/DER path for mTLS authentication (`requires
+    /// --client-cert`).
     #[arg(long, requires = "client_cert", value_name = "PATH")]
     pub client_key: Option<PathBuf>,
 
@@ -262,13 +289,21 @@ pub(crate) struct VerifyWireArgs {
     #[arg(long, default_value_t = false)]
     pub check_cdp: bool,
 
+    /// Strictly verify live certificate chain against the host OS CA trust bundle (`NR005`).
+    #[arg(long, default_value_t = false)]
+    pub system_trust: bool,
+
     /// Wire framing protocol (`auto` infers `5432 -> postgres`, `25/587 -> smtp`).
     #[arg(long, value_enum, default_value_t = CliWireProtocol::Auto)]
     pub proto: CliWireProtocol,
 
     /// Probe timeout in milliseconds.
-    #[arg(long, default_value_t = 2000)]
+    #[arg(long, visible_alias = "wire-timeout-ms", default_value_t = 5000)]
     pub timeout_ms: u64,
+
+    /// Shared `SC-081v3` expiry thresholds (`NR015`).
+    #[command(flatten)]
+    pub expiry: ExpiryThresholdArgs,
 
     /// Output format.
     #[arg(long, value_enum, default_value_t = OutputFormat::Table)]
@@ -278,11 +313,11 @@ pub(crate) struct VerifyWireArgs {
 /// Arguments for `needreload preflight`.
 #[derive(Debug, Parser)]
 pub(crate) struct PreflightArgs {
-    /// Path to PEM/DER certificate chain.
+    /// Path to PEM/DER certificate chain (or combined HAProxy PEM bundle under `--mode haproxy`).
     pub cert_path: PathBuf,
 
-    /// Path to matching private key.
-    pub key_path: PathBuf,
+    /// Path to matching private key (optional when `--mode haproxy` and key is embedded in `CERT_PATH`).
+    pub key_path: Option<PathBuf>,
 
     /// Optional issuer CA certificate to cryptographically verify leaf signature.
     #[arg(long)]
@@ -295,6 +330,10 @@ pub(crate) struct PreflightArgs {
     /// Daemon-specific reload semantics checks (`postgresql`, `nginx`, `redis`, ...).
     #[arg(long, value_enum, default_value_t = CliServiceMode::Generic)]
     pub mode: CliServiceMode,
+
+    /// Shared `SC-081v3` expiry thresholds (`NR015`).
+    #[command(flatten)]
+    pub expiry: ExpiryThresholdArgs,
 
     /// Output format.
     #[arg(long, value_enum, default_value_t = OutputFormat::Table)]
@@ -356,6 +395,10 @@ pub(crate) struct ServeArgs {
     /// Filter `--k8s-api` exporter audit to specific namespace(s) (repeatable).
     #[arg(long = "k8s-namespace", value_name = "NS")]
     pub k8s_namespaces: Vec<String>,
+
+    /// Shared `SC-081v3` expiry thresholds (`NR015`).
+    #[command(flatten)]
+    pub expiry: ExpiryThresholdArgs,
 }
 
 /// Arguments for `needreload doctor`.

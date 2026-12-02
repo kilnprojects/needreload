@@ -35,7 +35,7 @@ pub use k8s_client::{
     fetch_k8s_cluster_snapshot, resolve_k8s_connection,
 };
 pub use keystores::{
-    AcmeCertEntry, AcmeStoreInspectionSummary, JwtTokenSummary, KeystoreCertEntry,
+    AcmeCertEntry, AcmeKeyStatus, AcmeStoreInspectionSummary, JwtTokenSummary, KeystoreCertEntry,
     KeystoreFormatKind, KeystoreInspectionSummary, inspect_jwt_token_file, inspect_keystore_bytes,
     inspect_keystore_file, inspect_traefik_acme_json,
 };
@@ -45,5 +45,6 @@ pub use kube::{
 };
 pub use wire_probe::{
     ClientAuthSpec, OcspStapleInfo, WireProbeOutcome, WireProtocol, probe_endpoint,
-    probe_endpoint_with_auth, resolve_wire_target,
+    probe_endpoint_with_auth, resolve_wire_target, san_matches_hostname,
+    verify_chain_against_system_trust,
 };

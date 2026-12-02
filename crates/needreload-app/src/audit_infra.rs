@@ -16,18 +16,20 @@ use needreload_domain::{
     CertIdentity, Finding, FindingKind, ProcessContext, RemediationAction, Severity,
     same_socket_lineage,
 };
-use needreload_linux::{extract_file_meta, ticks_to_unix_secs};
+use needreload_linux::{extract_file_meta, file_mtime_millis, ticks_to_unix_millis};
 use needreload_tls::{
-    AcmeCertEntry, ChainMemberExpiry, KeystoreCertEntry, inspect_jwt_token_file,
+    AcmeCertEntry, AcmeKeyStatus, ChainMemberExpiry, KeystoreCertEntry, inspect_jwt_token_file,
     inspect_keystore_file, inspect_traefik_acme_json,
 };
 
 use crate::{
-    config::ScanConfig, preflight::expiry_to_finding_fields, telemetry::TelemetryCollector,
+    audit_artifacts::boot_drift_grace_ms,
+    config::ScanConfig,
+    preflight::{expiry_to_finding_fields, format_expiry_budget},
+    telemetry::TelemetryCollector,
 };
 
 const TRUSTSTORE_ANCHOR_GRACE_SECS: i64 = 2;
-const BOOT_MTIME_GRACE_SECS: i64 = 5;
 const JWT_EXPIRING_SOON_SECS: i64 = 300;
 
 /// Mapping from lowercase SAN DNS/IP string to source file path and leaf cert identity.
@@ -52,7 +54,8 @@ pub(crate) struct ProcTruststoreRef {
     pub source: &'static str,
 }
 
-/// Emits `NR015` when a non-root intermediate CA inside `2..=16` chain certs is expired or near expiry.
+/// Emits `NR015` when a non-root intermediate CA inside `2..=16` chain certs is expired or near
+/// expiry.
 pub(crate) fn append_intermediate_expiry_finding(
     target_label: &str,
     intermediate: Option<&ChainMemberExpiry>,
@@ -71,13 +74,12 @@ pub(crate) fn append_intermediate_expiry_finding(
         rule_id: Cow::Borrowed("NR015"),
         severity: alert.severity,
         summary: format!(
-            "Intermediate CA [chain#{}] {} on {} {} (subject: {}, life={} permille)",
+            "Intermediate CA [chain#{}] {} on {} {} (subject: {})",
             ca.chain_index,
             ca.subject,
             target_label,
-            alert.label,
+            format_expiry_budget(&alert),
             ca.subject,
-            alert.remaining_permille
         ),
         details: FindingKind::CertificateLifecycleAlert {
             target: String::from(target_label),
@@ -184,10 +186,7 @@ fn audit_single_keystore_entry(
         findings.push(Finding {
             rule_id: Cow::Borrowed("NR015"),
             severity: alert.severity,
-            summary: format!(
-                "Keystore entry {label} {} (life={} permille)",
-                alert.label, alert.remaining_permille
-            ),
+            summary: format!("Keystore entry {label} {}", format_expiry_budget(&alert)),
             details: FindingKind::CertificateLifecycleAlert {
                 target: label.clone(),
                 seconds_delta: alert.seconds_delta,
@@ -268,19 +267,35 @@ fn audit_single_acme_entry(
             .entry(san.to_ascii_lowercase())
             .or_insert_with(|| (sctx.path.to_path_buf(), entry.leaf.clone()));
     }
-    if entry.missing_or_empty_key {
+    if let Some((severity, summary, detail, hint)) = match entry.key_status {
+        AcmeKeyStatus::SpkiMismatch => Some((
+            Severity::Critical,
+            format!(
+                "Traefik ACME entry {label} private key SPKI does NOT match certificate public key"
+            ),
+            "spki_mismatch",
+            "Do NOT reload! Restore matching certificate/key pair in acme.json.",
+        )),
+        AcmeKeyStatus::MissingOrMalformed => Some((
+            Severity::High,
+            format!("Traefik ACME entry {label} has empty or invalid private key"),
+            "missing_or_invalid_acme_key",
+            "Restore matching private key or trigger clean ACME re-issuance.",
+        )),
+        AcmeKeyStatus::Valid => None,
+    } {
         findings.push(Finding {
             rule_id: Cow::Borrowed("NR005"),
-            severity: Severity::High,
-            summary: format!("Traefik ACME entry {label} has empty or invalid private key"),
+            severity,
+            summary,
             details: FindingKind::PartialRotationMismatch {
                 cert_path: label.clone(),
                 key_path: String::from(sctx.path_str),
-                detail: String::from("missing_or_invalid_acme_key"),
+                detail: String::from(detail),
             },
             process: None,
             remediation: RemediationAction::FixArtifactBeforeReload {
-                hint: Box::from("Restore matching private key or trigger clean ACME re-issuance."),
+                hint: Box::from(hint),
             },
         });
     }
@@ -293,10 +308,7 @@ fn audit_single_acme_entry(
         findings.push(Finding {
             rule_id: Cow::Borrowed("NR015"),
             severity: alert.severity,
-            summary: format!(
-                "Traefik ACME cert {label} {} (life={} permille)",
-                alert.label, alert.remaining_permille
-            ),
+            summary: format!("Traefik ACME cert {label} {}", format_expiry_budget(&alert)),
             details: FindingKind::CertificateLifecycleAlert {
                 target: label.clone(),
                 seconds_delta: alert.seconds_delta,
@@ -381,7 +393,7 @@ pub(crate) fn audit_jwt_token_files(
 /// Audits system CA anchor compilation desync (`NR021`) and post-boot process truststore updates.
 pub(crate) fn audit_truststore_desync(
     cfg: &ScanConfig,
-    boot_time_unix: Option<i64>,
+    boot_timing: Option<(i64, bool)>,
     proc_truststores: &[ProcTruststoreRef],
     findings: &mut Vec<Finding>,
 ) {
@@ -400,9 +412,10 @@ pub(crate) fn audit_truststore_desync(
         );
     }
 
-    let Some(btime) = boot_time_unix else {
+    let Some((boot_ms, subsecond_accurate)) = boot_timing else {
         return;
     };
+    let grace_ms = boot_drift_grace_ms(subsecond_accurate);
     let mut emitted: HashSet<(u32, PathBuf)> = HashSet::new();
     for item in proc_truststores {
         if !emitted.insert((item.ctx.pid, item.path.clone())) {
@@ -411,9 +424,12 @@ pub(crate) fn audit_truststore_desync(
         let Ok(meta) = fs::metadata(&item.path) else {
             continue;
         };
-        let proc_start_unix = ticks_to_unix_secs(btime, item.start_ticks);
-        let file_mtime = extract_file_meta(&meta).mtime_secs;
-        if file_mtime > proc_start_unix.saturating_add(BOOT_MTIME_GRACE_SECS) {
+        let proc_start_ms = ticks_to_unix_millis(boot_ms, item.start_ticks);
+        let proc_start_unix = proc_start_ms.div_euclid(1_000);
+        let mf = extract_file_meta(&meta);
+        let file_mtime = mf.mtime_secs;
+        let file_mtime_ms = file_mtime_millis(&mf);
+        if file_mtime_ms > proc_start_ms.saturating_add(grace_ms) {
             let path_str = item.path.display().to_string();
             findings.push(Finding {
                 rule_id: Cow::Borrowed("NR021"),
@@ -488,7 +504,8 @@ pub(crate) fn check_anchor_dir_vs_bundle(
     }
 }
 
-/// Detects disjoint listener masters holding distinct socket inodes on the exact same `ip:port` (`NR022`).
+/// Detects disjoint listener masters holding distinct socket inodes on the exact same `ip:port`
+/// (`NR022`).
 pub(crate) fn audit_socket_listener_conflicts(
     listeners: &ListenerHoldersMap,
     findings: &mut Vec<Finding>,

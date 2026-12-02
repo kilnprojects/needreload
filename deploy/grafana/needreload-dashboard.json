@@ -49,7 +49,7 @@
     },
     {
       "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-      "fieldConfig": { "defaults": { "unit": "ms" } },
+      "fieldConfig": { "defaults": { "unit": "ms", "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "yellow", "value": 500 }, { "color": "red", "value": 2000 }] } } },
       "gridPos": { "h": 4, "w": 6, "x": 18, "y": 0 },
       "id": 4,
       "options": { "reduceOptions": { "calcs": ["lastNotNull"] } },
@@ -59,12 +59,38 @@
     },
     {
       "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-      "fieldConfig": { "defaults": { "unit": "s", "thresholds": { "mode": "absolute", "steps": [{ "color": "red", "value": null }, { "color": "orange", "value": 604800 }, { "color": "yellow", "value": 1814400 }, { "color": "green", "value": 2592000 }] } } },
+      "fieldConfig": {
+        "defaults": { "custom": { "align": "left" } },
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "Expires In" },
+            "properties": [
+              { "id": "unit", "value": "s" },
+              { "id": "custom.width", "value": 125 },
+              { "id": "custom.cellOptions", "value": { "type": "color-background", "mode": "basic" } },
+              { "id": "thresholds", "value": { "mode": "absolute", "steps": [{ "color": "red", "value": null }, { "color": "orange", "value": 604800 }, { "color": "yellow", "value": 1814400 }, { "color": "green", "value": 2592000 }] } }
+            ]
+          },
+          { "matcher": { "id": "byName", "options": "Host" }, "properties": [{ "id": "custom.width", "value": 115 }] },
+          { "matcher": { "id": "byName", "options": "Source" }, "properties": [{ "id": "custom.width", "value": 95 }] },
+          { "matcher": { "id": "byName", "options": "Serial" }, "properties": [{ "id": "custom.width", "value": 135 }] }
+        ]
+      },
       "gridPos": { "h": 10, "w": 24, "x": 0, "y": 4 },
       "id": 5,
-      "options": { "sortBy": [{ "desc": false, "displayName": "Value" }] },
-      "targets": [{ "expr": "needreload_cert_expires_in_seconds", "format": "table", "instant": true }],
+      "options": { "sortBy": [{ "desc": false, "displayName": "Expires In" }] },
+      "targets": [{ "expr": "sort(needreload_cert_expires_in_seconds)", "format": "table", "instant": true }],
       "title": "Observed X.509 Certificates Sorted by Remaining Lifetime (Disk, Keystores, ACME, Kubeconfig, Live Wire)",
+      "transformations": [
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": { "Time": true, "__name__": true, "job": true },
+            "indexByName": { "instance": 0, "source_kind": 1, "subject": 2, "target": 3, "issuer": 4, "serial": 5, "Value": 6 },
+            "renameByName": { "instance": "Host", "source_kind": "Source", "subject": "Subject", "target": "Target / Artifact", "issuer": "Issuer", "serial": "Serial", "Value": "Expires In" }
+          }
+        }
+      ],
       "type": "table"
     },
     {

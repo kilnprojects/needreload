@@ -3,7 +3,7 @@
 //! Defines strongly typed findings covering TLS reload drift, Linux inode pinning
 //! (single-file bind mounts and Kubernetes `subPath`), `systemd` `EnvironmentFile`
 //! divergence, encrypted-key PostgreSQL traps, worker file-descriptor exhaustion,
-//! dormant scheduled consumers, and blinded zero-knowledge `safe-to-revoke` checks.
+//! dormant scheduled consumers, and digest-only `safe-to-revoke` checks.
 
 #![no_std]
 #![forbid(unsafe_code)]

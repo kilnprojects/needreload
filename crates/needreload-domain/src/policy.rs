@@ -13,17 +13,21 @@ const SECS_PER_DAY: u64 = 86_400;
 
 /// Threshold policy for evaluating X.509 certificate lifecycle health.
 ///
-/// Combines fixed day thresholds with relative lifetime remaining in permille (`0..=1000`,
-/// where `333` corresponds to `33.3%` remaining — recommended for 47-day/6-day ACME certs).
+/// Combines fixed day thresholds with bounded relative lifetime remaining in permille
+/// (`0..=1000`, defaulting to `100` critical / `200` warn so alerts fire *after* standard
+/// ACME `1/3`-lifetime renewal windows without paging months or years early on long-lived
+/// certificates or Root CAs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExpiryPolicy {
     /// Emit `High` severity alert when remaining validity falls below this many days.
     pub critical_days: u32,
     /// Emit `Medium` severity alert when remaining validity falls below this many days.
     pub warn_days: u32,
-    /// Emit `High` severity alert when remaining lifetime is below this permille (`0..=1000`).
+    /// Emit `High` severity alert when remaining lifetime is below this permille (`0..=1000`),
+    /// bounded to a maximum `14`-day (or `critical_days`) window.
     pub critical_lifetime_permille: u16,
-    /// Emit `Medium` severity alert when remaining lifetime is below this permille (`0..=1000`).
+    /// Emit `Medium` severity alert when remaining lifetime is below this permille (`0..=1000`),
+    /// bounded to a maximum `28`-day (or `warn_days`) window.
     pub warn_lifetime_permille: u16,
 }
 
@@ -31,9 +35,9 @@ impl Default for ExpiryPolicy {
     fn default() -> Self {
         Self {
             critical_days: 7,
-            warn_days: 21,
-            critical_lifetime_permille: 150,
-            warn_lifetime_permille: 333,
+            warn_days: 14,
+            critical_lifetime_permille: 100,
+            warn_lifetime_permille: 200,
         }
     }
 }
@@ -105,16 +109,23 @@ impl ExpiryPolicy {
 
         let critical_secs = u64::from(self.critical_days).saturating_mul(SECS_PER_DAY);
         let warn_secs = u64::from(self.warn_days).saturating_mul(SECS_PER_DAY);
+        let crit_permille_cap_secs =
+            u64::from(self.critical_days.max(14)).saturating_mul(SECS_PER_DAY);
+        let warn_permille_cap_secs = u64::from(self.warn_days.max(28)).saturating_mul(SECS_PER_DAY);
 
-        if remaining_secs <= critical_secs || remaining_permille <= self.critical_lifetime_permille
-        {
+        let crit_by_permille = remaining_permille <= self.critical_lifetime_permille
+            && remaining_secs <= crit_permille_cap_secs;
+        let warn_by_permille = remaining_permille <= self.warn_lifetime_permille
+            && remaining_secs <= warn_permille_cap_secs;
+
+        if remaining_secs <= critical_secs || crit_by_permille {
             return CertExpiryStatus::CriticalExpiry {
                 remaining_secs,
                 remaining_permille,
             };
         }
 
-        if remaining_secs <= warn_secs || remaining_permille <= self.warn_lifetime_permille {
+        if remaining_secs <= warn_secs || warn_by_permille {
             return CertExpiryStatus::WarnExpiry {
                 remaining_secs,
                 remaining_permille,
@@ -246,6 +257,10 @@ mod tests {
         let na_100d = nb + 100 * 86_400;
         assert!(matches!(
             policy.evaluate(nb, na_100d, na_100d - 30 * 86_400),
+            CertExpiryStatus::Healthy { .. }
+        ));
+        assert!(matches!(
+            policy.evaluate(nb, na_100d, na_100d - 18 * 86_400),
             CertExpiryStatus::WarnExpiry { .. }
         ));
         let p_strict_permille = ExpiryPolicy {
@@ -257,6 +272,35 @@ mod tests {
         assert!(matches!(
             p_strict_permille.evaluate(nb, na_100d, na_100d - 10 * 86_400),
             CertExpiryStatus::WarnExpiry { .. }
+        ));
+    }
+
+    #[test]
+    fn bounded_permille_avoids_long_cert_and_ca_alert_fatigue() {
+        let policy = ExpiryPolicy::default();
+        let issued = 1_700_000_000_i64;
+        let end_pypi = issued + 397 * 86_400;
+        assert!(matches!(
+            policy.evaluate(issued, end_pypi, end_pypi - 57 * 86_400),
+            CertExpiryStatus::Healthy { .. }
+        ));
+        let end_root = issued + 7_300 * 86_400;
+        assert!(matches!(
+            policy.evaluate(issued, end_root, end_root - 1_120 * 86_400),
+            CertExpiryStatus::Healthy { .. }
+        ));
+        let end_acme = issued + 47 * 86_400;
+        assert!(matches!(
+            policy.evaluate(issued, end_acme, end_acme - 16 * 86_400),
+            CertExpiryStatus::Healthy { .. }
+        ));
+        assert!(matches!(
+            policy.evaluate(issued, end_acme, end_acme - 9 * 86_400),
+            CertExpiryStatus::WarnExpiry { .. }
+        ));
+        assert!(matches!(
+            policy.evaluate(issued, end_acme, end_acme - 6 * 86_400),
+            CertExpiryStatus::CriticalExpiry { .. }
         ));
     }
 }

@@ -298,13 +298,25 @@ fn classify_fd_target(
     let open_mtime_secs = open_fields.mtime_secs;
 
     let disk_probe = resolve_disk_target(clean_path, proc_root_dir);
-    let (current_disk_inode, disk_mtime_secs) = disk_probe
+    let (mut current_disk_inode, mut disk_mtime_secs) = disk_probe
         .as_ref()
         .and_then(|p| fs::metadata(p).ok())
         .map_or((None, None), |m| {
             let df = extract_file_meta(&m);
             (Some(df.ino), Some(df.mtime_secs))
         });
+
+    if !is_deleted
+        && current_disk_inode == Some(open_inode)
+        && let Some(live_target) = resolve_certbot_live_target(clean_path, proc_root_dir)
+        && let Ok(live_meta) = fs::metadata(&live_target)
+    {
+        let live_df = extract_file_meta(&live_meta);
+        if live_df.ino != open_inode {
+            current_disk_inode = Some(live_df.ino);
+            disk_mtime_secs = Some(live_df.mtime_secs);
+        }
+    }
 
     Some(OpenSecretFd {
         fd: fd_num,
@@ -324,6 +336,31 @@ fn resolve_disk_target(clean_path: &str, proc_root_dir: &Path) -> Option<std::pa
     } else {
         Some(std::path::PathBuf::from(clean_path))
     }
+}
+
+/// Resolves Certbot `.../archive/<domain>/<stem><digits>.<ext>` targets back to their active
+/// companion symlink `.../live/<domain>/<stem>.<ext>` so kernel-resolved FD targets still detect
+/// symlink rotation (`NR002`).
+fn resolve_certbot_live_target(
+    clean_path: &str,
+    proc_root_dir: &Path,
+) -> Option<std::path::PathBuf> {
+    let (prefix, rest) = clean_path.rsplit_once("/archive/")?;
+    let (subdir, filename) = match rest.rsplit_once('/') {
+        Some((dir, file)) if !dir.is_empty() && !dir.contains("..") => (Some(dir), file),
+        None => (None, rest),
+        _ => return None,
+    };
+    let (base, ext) = filename.rsplit_once('.')?;
+    let stem = base.trim_end_matches(|ch: char| ch.is_ascii_digit());
+    if stem.is_empty() || stem.len() == base.len() {
+        return None;
+    }
+    let live_path = subdir.map_or_else(
+        || format!("{prefix}/live/{stem}.{ext}"),
+        |dir| format!("{prefix}/live/{dir}/{stem}.{ext}"),
+    );
+    resolve_disk_target(&live_path, proc_root_dir)
 }
 
 #[inline]
@@ -392,5 +429,37 @@ mod tests {
     fn parses_kernel_socket_inode() {
         assert_eq!(parse_socket_inode("socket:[991122]"), Some(991_122));
         assert_eq!(parse_socket_inode("/etc/ssl/cert.pem"), None);
+    }
+
+    #[test]
+    fn detects_certbot_live_symlink_rotation_from_archive_fd()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let arch = tmp.path().join("letsencrypt/archive/api.local");
+        let live = tmp.path().join("letsencrypt/live/api.local");
+        fs::create_dir_all(&arch)?;
+        fs::create_dir_all(&live)?;
+
+        let v1 = arch.join("fullchain1.pem");
+        let v2 = arch.join("fullchain2.pem");
+        fs::write(&v1, b"CERT_V1")?;
+        fs::write(&v2, b"CERT_V2")?;
+        std::os::unix::fs::symlink(&v2, live.join("fullchain.pem"))?;
+
+        let proc_root = tmp.path().join("proc");
+        let fd_dir = proc_root.join("777/fd");
+        fs::create_dir_all(&fd_dir)?;
+        std::os::unix::fs::symlink(&v1, fd_dir.join("3"))?;
+
+        let metrics = ScanMetrics::new();
+        let snap = inspect_pid_fds(777, &proc_root, &metrics);
+        let fd = snap
+            .secret_fds
+            .first()
+            .ok_or("expected open archive cert fd")?;
+        if fd.current_disk_inode == Some(fd.open_inode) {
+            return Err("expected NR002 stale archive inode vs live symlink".into());
+        }
+        Ok(())
     }
 }

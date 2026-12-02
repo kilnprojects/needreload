@@ -22,7 +22,8 @@ use std::{io::Read as _, path::Path};
 
 pub use container::{
     CgroupRuntime, HostProcessSnapshot, ProcessStartMap, inspect_process_context,
-    read_nofile_limit, read_proc_boot_time_secs, resolve_runtime_from_cgroup, ticks_to_unix_secs,
+    read_nofile_limit, read_proc_boot_time_millis, read_proc_boot_time_secs,
+    resolve_runtime_from_cgroup, ticks_to_unix_millis, ticks_to_unix_secs,
 };
 pub use cron::{DormantJobEntry, scan_scheduled_jobs};
 pub use environ::{
@@ -35,7 +36,7 @@ pub use error::{LinuxIoError, LinuxIoResult};
 pub use mountinfo::{BindMountEntry, check_mount_drift, parse_mountinfo_bytes};
 pub use os_runtime::{
     FileMetaFields, NativeOsProcess, discover_native_nonlinux_processes, extract_file_meta,
-    parse_macos_lsof_f_output, parse_windows_netstat_and_tasklist,
+    file_mtime_millis, parse_macos_lsof_f_output, parse_windows_netstat_and_tasklist,
 };
 pub use proc_fd::{
     FdInspection, OpenFdSnapshot, OpenSecretFd, inspect_pid_fds, is_credential_or_tls_path,

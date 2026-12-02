@@ -18,8 +18,10 @@ use needreload_tls::{
 use zeroize::Zeroizing;
 
 use crate::{
-    audit_infra::append_intermediate_expiry_finding, config::ScanConfig,
-    preflight::expiry_to_finding_fields, telemetry::TelemetryCollector,
+    audit_infra::append_intermediate_expiry_finding,
+    config::ScanConfig,
+    preflight::{expiry_to_finding_fields, format_expiry_budget},
+    telemetry::TelemetryCollector,
 };
 
 struct AuditSink<'a> {
@@ -303,10 +305,7 @@ fn emit_cert_lifecycle_and_chain(
         sink.findings.push(Finding {
             rule_id: Cow::Borrowed("NR015"),
             severity: alert.severity,
-            summary: format!(
-                "Kubernetes cert {label} {} (life={} permille)",
-                alert.label, alert.remaining_permille
-            ),
+            summary: format!("Kubernetes cert {label} {}", format_expiry_budget(&alert)),
             details: FindingKind::CertificateLifecycleAlert {
                 target: String::from(label),
                 seconds_delta: alert.seconds_delta,

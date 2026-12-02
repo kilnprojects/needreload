@@ -44,11 +44,14 @@ pub fn classify_expiry_severity(
     total_secs: u64,
     crit_secs: u64,
     warn_secs: u64,
+    crit_permille_cap_secs: u64,
+    warn_permille_cap_secs: u64,
     crit_permille: u16,
     warn_permille: u16,
 ) -> (severity_code: u8)
     requires
         crit_secs <= warn_secs,
+        crit_permille_cap_secs <= warn_permille_cap_secs,
         crit_permille <= warn_permille,
         warn_permille <= 1000,
     ensures
@@ -59,9 +62,11 @@ pub fn classify_expiry_severity(
     }
     let clamped_rem = if remaining_secs > total_secs { total_secs } else { remaining_secs };
     let permille = verified_remaining_permille(clamped_rem, total_secs);
-    if remaining_secs <= crit_secs || permille <= crit_permille {
+    let crit_by_permille = permille <= crit_permille && remaining_secs <= crit_permille_cap_secs;
+    let warn_by_permille = permille <= warn_permille && remaining_secs <= warn_permille_cap_secs;
+    if remaining_secs <= crit_secs || crit_by_permille {
         1
-    } else if remaining_secs <= warn_secs || permille <= warn_permille {
+    } else if remaining_secs <= warn_secs || warn_by_permille {
         2
     } else {
         4
@@ -96,7 +101,7 @@ pub fn verified_same_socket_lineage(
 pub fn main() {
     let p = verified_remaining_permille(36, 144);
     assert(p <= 1000);
-    let sev = classify_expiry_severity(36, 144, 7, 21, 150, 333);
+    let sev = classify_expiry_severity(36, 144, 7, 14, 14, 28, 100, 200);
     assert(sev == 1 || sev == 2 || sev == 4);
     let sibling = verified_same_socket_lineage(101, 100, true, 102, 100);
     assert(sibling);

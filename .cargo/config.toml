@@ -1,10 +1,6 @@
 [build]
 warnings = "deny"
 
-[target.'cfg(target_os = "linux")']
-linker = "clang"
-rustflags = ["-C", "link-arg=-fuse-ld=mold"]
-
 [alias]
 xclippy = "clippy --locked --workspace --all-targets --all-features"
 xcheck = "check --locked --workspace --all-targets --all-features"

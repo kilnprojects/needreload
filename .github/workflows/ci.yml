@@ -73,8 +73,10 @@ jobs:
       - name: Cache Cargo registry and build targets
         uses: Swatinem/rust-cache@9d47c6ad4b02e050fd481d890b2ea34778fd09d6 # v2.7.8
 
-      - name: Run workspace test suite
-        run: cargo test --locked --workspace --all-features
+      - name: Build CLI binary & run workspace test suite
+        run: |
+          cargo build --locked --bin needreload --all-features
+          cargo test --locked --workspace --all-features
 
       - name: Verify domain & zeroize UB freedom under Miri
         run: cargo +nightly miri test --locked -p needreload-domain

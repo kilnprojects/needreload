@@ -36,24 +36,38 @@ jobs:
 
       - name: Install cross-compilation packages
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends musl-tools gcc-aarch64-linux-gnu
+          if [ "${{ matrix.target }}" = "x86_64-unknown-linux-musl" ]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends musl-tools
+          else
+            curl -fsSL "https://ziglang.org/download/0.13.0/zig-linux-x86_64-0.13.0.tar.xz" -o /tmp/zig.tar.xz
+            mkdir -p /tmp/zig && tar -xJf /tmp/zig.tar.xz --strip-components=1 -C /tmp/zig
+            curl -fsSL "https://github.com/rust-cross/cargo-zigbuild/releases/download/v0.24.1/cargo-zigbuild-x86_64-unknown-linux-musl.tar.xz" -o /tmp/czb.tar.xz
+            tar -xJf /tmp/czb.tar.xz --strip-components=1 -C /tmp/zig
+            echo "/tmp/zig" >> "${GITHUB_PATH}"
+          fi
 
       - name: Build stripped release binary
         env:
           TARGET: ${{ matrix.target }}
           ARCHIVE: ${{ matrix.archive }}
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: aarch64-linux-gnu-gcc
         run: |
-          cargo build --release --locked --target "${TARGET}" --bin needreload
+          if [ "${TARGET}" = "x86_64-unknown-linux-musl" ]; then
+            cargo build --release --locked --target "${TARGET}" --bin needreload
+          else
+            RUSTFLAGS="-A linker_messages" cargo zigbuild --release --locked --target "${TARGET}" --bin needreload
+          fi
           mkdir -p dist
           cp "target/${TARGET}/release/needreload" "dist/needreload"
           strip --strip-all "dist/needreload" || true
-          tar -C dist -czf "dist/${ARCHIVE}.tar.gz" needreload
-          sha256sum "dist/${ARCHIVE}.tar.gz" > "dist/${ARCHIVE}.tar.gz.sha256"
+          (
+            cd dist
+            tar -czf "${ARCHIVE}.tar.gz" needreload
+            sha256sum "${ARCHIVE}.tar.gz" > "${ARCHIVE}.tar.gz.sha256"
+          )
 
       - name: Upload release archive artifact
-        uses: actions/upload-artifact@b7c566a772e6b6b99ed751c47f723a174607f089 # v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ matrix.archive }}
           path: |
@@ -62,7 +76,7 @@ jobs:
 
   build-macos:
     name: Build macOS Binary (${{ matrix.target }})
-    runs-on: macos-14
+    runs-on: macos-15-intel
     permissions:
       contents: read
     strategy:
@@ -94,11 +108,14 @@ jobs:
           mkdir -p dist
           cp "target/${TARGET}/release/needreload" "dist/needreload"
           strip -x "dist/needreload" || true
-          tar -C dist -czf "dist/${ARCHIVE}.tar.gz" needreload
-          shasum -a 256 "dist/${ARCHIVE}.tar.gz" > "dist/${ARCHIVE}.tar.gz.sha256"
+          (
+            cd dist
+            tar -czf "${ARCHIVE}.tar.gz" needreload
+            shasum -a 256 "${ARCHIVE}.tar.gz" > "${ARCHIVE}.tar.gz.sha256"
+          )
 
       - name: Upload macOS release archive
-        uses: actions/upload-artifact@b7c566a772e6b6b99ed751c47f723a174607f089 # v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ matrix.archive }}
           path: |
@@ -134,7 +151,7 @@ jobs:
           Add-Content -Path dist/needreload-windows-amd64.zip.sha256 -Value "`n" -NoNewline
 
       - name: Upload Windows release archive
-        uses: actions/upload-artifact@b7c566a772e6b6b99ed751c47f723a174607f089 # v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: needreload-windows-amd64
           path: |
@@ -150,8 +167,9 @@ jobs:
       contents: write
     steps:
       - name: Download release artifacts
-        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
+          pattern: needreload-*
           path: artifacts
           merge-multiple: true
 
@@ -163,6 +181,7 @@ jobs:
           cd artifacts
           cat ./*.sha256 > checksums.txt
           gh release create "${TAG_NAME}" \
+            --repo "${{ github.repository }}" \
             --title "needreload ${TAG_NAME}" \
             --generate-notes \
             needreload-linux-amd64.tar.gz \
@@ -171,3 +190,64 @@ jobs:
             needreload-darwin-amd64.tar.gz \
             needreload-windows-amd64.zip \
             checksums.txt
+
+  publish-container:
+    name: Publish Multi-Arch Container (GHCR)
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-linux]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Download Linux static release archives
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: needreload-linux-*
+          path: ctx-archives
+          merge-multiple: true
+
+      - name: Prepare Distroless multi-arch build context
+        run: |
+          mkdir -p ctx/linux/amd64 ctx/linux/arm64
+          tar -xzf ctx-archives/needreload-linux-amd64.tar.gz -C ctx/linux/amd64
+          tar -xzf ctx-archives/needreload-linux-arm64.tar.gz -C ctx/linux/arm64
+          cat <<'EOF' > ctx/Containerfile
+          FROM gcr.io/distroless/static-debian12:nonroot
+          ARG TARGETPLATFORM
+          COPY ${TARGETPLATFORM}/needreload /usr/local/bin/needreload
+          EXPOSE 9108
+          USER 65532:65532
+          ENTRYPOINT ["/usr/local/bin/needreload"]
+          CMD ["serve", "--listen", "0.0.0.0:9108", "--proc-root", "/host/proc"]
+          EOF
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract container metadata tags
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern=v{{version}}
+            type=raw,value=latest
+
+      - name: Build and push multi-arch Distroless image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ctx
+          file: ctx/Containerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
